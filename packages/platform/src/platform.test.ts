@@ -1,19 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const mock = vi.hoisted(() => ({
   version: vi.fn(() => '{"tag":"v0.56.0"}'),
-  elevation: vi.fn(),
   hyprland: { warpTo: vi.fn(), capture: vi.fn(), compositorFocus: true },
-  overlayWindow: {
-    warpTo: vi.fn(),
-    capture: vi.fn(),
-    compositorFocus: false,
-    activateOverlay: vi.fn(),
-    focusTarget: vi.fn(),
-  },
+  native: { warpTo: vi.fn(), capture: vi.fn(), compositorFocus: false, activateOverlay: vi.fn(), focusTarget: vi.fn() },
   controller: { events: { on: vi.fn() }, targetHasFocus: true },
 }))
-vi.mock('node:child_process', () => ({ execFile: vi.fn(), execFileSync: mock.version, execSync: mock.elevation }))
+vi.mock('node:child_process', () => ({ execFileSync: mock.version }))
 vi.mock('electron-overlay-window', () => ({ OverlayController: mock.controller }))
+// input.ts resolves layout keycodes and polls the pointer through user32; the native module cannot load under vite.
+vi.mock('./ms-windows/keyboard-layout', () => ({ layoutKeycode: (keycode: number) => keycode }))
+vi.mock('./ms-windows/pointer-fallback', () => ({ loadWindowsPointerReaders: () => null }))
 vi.mock('./linux/desktops/hyprland/backend', () => ({
   createHyprlandBackend: () => ({
     traits: { compositorFocus: mock.hyprland.compositorFocus },
@@ -23,22 +19,18 @@ vi.mock('./linux/desktops/hyprland/backend', () => ({
 }))
 vi.mock('./overlay-window-backend', () => ({
   createOverlayWindowBackend: () => ({
-    traits: { compositorFocus: mock.overlayWindow.compositorFocus },
-    cursor: { warpTo: mock.overlayWindow.warpTo },
-    capture: { captureGame: mock.overlayWindow.capture },
-    windowTracker: { activateOverlay: mock.overlayWindow.activateOverlay, focusTarget: mock.overlayWindow.focusTarget },
+    traits: { compositorFocus: mock.native.compositorFocus },
+    cursor: { warpTo: mock.native.warpTo },
+    capture: { captureGame: mock.native.capture },
+    windowTracker: { activateOverlay: mock.native.activateOverlay, focusTarget: mock.native.focusTarget },
   }),
 }))
 
 beforeEach(() => {
   vi.resetModules()
   vi.clearAllMocks()
-  mock.elevation.mockReset()
   vi.stubGlobal('process', { ...process, platform: 'linux' })
   vi.stubEnv('HYPRLAND_INSTANCE_SIGNATURE', 'test')
-  // Keep compositor probing off the host session.
-  vi.stubEnv('XDG_RUNTIME_DIR', '')
-  vi.stubEnv('WAYLAND_DISPLAY', '')
 })
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -56,11 +48,11 @@ it('defers the compositor query until a backend member is first used', async () 
   expect(mock.version).toHaveBeenCalledOnce()
 })
 
-it('routes to the overlay-window backend outside a Hyprland session', async () => {
+it('routes to the native backend outside a Hyprland session', async () => {
   vi.stubEnv('HYPRLAND_INSTANCE_SIGNATURE', '')
   const { platform } = await import('./platform')
   platform().cursor.warpTo({ x: 1, y: 2 })
-  expect(mock.overlayWindow.warpTo).toHaveBeenCalledWith({ x: 1, y: 2 })
+  expect(mock.native.warpTo).toHaveBeenCalledWith({ x: 1, y: 2 })
   expect(platform().traits.compositorFocus).toBe(false)
   expect(platform().id).toBe('x11')
   expect(mock.version).not.toHaveBeenCalled()
@@ -77,29 +69,14 @@ it('subscribes to game window events and reads target focus without a compositor
 
 it.each([
   ['test', 'hyprland'],
-  ['', 'overlayWindow'],
+  ['', 'native'],
 ] as const)('routes capture with its options to the selected backend (signature %j)', async (signature, routed) => {
   vi.stubEnv('HYPRLAND_INSTANCE_SIGNATURE', signature)
-  const other = routed === 'hyprland' ? 'overlayWindow' : 'hyprland'
+  const other = routed === 'hyprland' ? 'native' : 'hyprland'
   const { platform } = await import('./platform')
   await platform().capture.captureGame({ skipFocusGate: true })
   expect(mock[routed].capture).toHaveBeenCalledWith({ skipFocusGate: true })
   expect(mock[other].capture).not.toHaveBeenCalled()
-})
-
-it.each(['linux', 'darwin'])('never starts the Windows admin check on %s', async (os) => {
-  vi.stubGlobal('process', { ...process, platform: os })
-  const { platform } = await import('./platform')
-  expect(platform().isElevated()).toBe(false)
-  expect(mock.elevation).not.toHaveBeenCalled()
-})
-
-it('routes elevation to the Windows implementation only on Windows', async () => {
-  vi.stubGlobal('process', { ...process, platform: 'win32' })
-  mock.elevation.mockReturnValue(Buffer.from(''))
-  const { platform } = await import('./platform')
-  expect(platform().isElevated()).toBe(true)
-  expect(mock.elevation).toHaveBeenCalledWith('net session', { stdio: 'ignore' })
 })
 
 it('routes focus handoffs through the selected backend', async () => {
@@ -107,6 +84,6 @@ it('routes focus handoffs through the selected backend', async () => {
   const { platform } = await import('./platform')
   platform().windowTracker.activateOverlay()
   platform().windowTracker.focusTarget()
-  expect(mock.overlayWindow.activateOverlay).toHaveBeenCalledOnce()
-  expect(mock.overlayWindow.focusTarget).toHaveBeenCalledOnce()
+  expect(mock.native.activateOverlay).toHaveBeenCalledOnce()
+  expect(mock.native.focusTarget).toHaveBeenCalledOnce()
 })

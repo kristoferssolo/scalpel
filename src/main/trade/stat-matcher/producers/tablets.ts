@@ -1,5 +1,5 @@
 import tabletMods from '@shared/data/trade/tablet-mods.json'
-import { BENEFICIAL_NEGATIVE_KEYWORDS } from '@shared/data/trade/beneficial-negatives'
+import { isBeneficialNegativeMod } from '@shared/data/trade/beneficial-negatives'
 import type { StatFilter } from '../../trade'
 import { findAdvMod } from '../adv-mods'
 import { computeValueBounds } from '../bounds'
@@ -100,6 +100,7 @@ export function buildTabletFilters(ctx: MatchContext): StatFilter[] {
     let value: number | null
 
     let aggregated: boolean | undefined
+    let isFixedValue = false
     const key = normalizeTabletModKey(cleaned)
     const mappedId = TABLET_MODS[key]
     if (mappedId) {
@@ -114,8 +115,12 @@ export function buildTabletFilters(ctx: MatchContext): StatFilter[] {
       // +increased Tribute, finding the opposite of the item).
       if (!isUnique && value != null && value > 0) {
         const clipNegative = REDUCING_KEYWORDS_RE.test(cleaned)
-        const statNegative = REDUCING_KEYWORDS_RE.test(statTextById(id))
-        if (clipNegative && !statNegative) value = -value
+        const statText = statTextById(id)
+        const statNegative = REDUCING_KEYWORDS_RE.test(statText)
+        // "slower" only flips against a "faster" stat; the table also maps a "slower"
+        // phrasing onto "increased Deliriousness", which isn't its opposite.
+        const slowerOnFaster = /\bslower\b/i.test(cleaned) && /\bfaster\b/i.test(statText)
+        if ((clipNegative && !statNegative) || slowerOnFaster) value = -value
       }
     } else {
       // A tablet mod whose clipboard text already matches the live trade stat
@@ -125,6 +130,9 @@ export function buildTabletFilters(ctx: MatchContext): StatFilter[] {
       id = matched.statId
       value = matched.value
       aggregated = matched.aggregated
+      // A count the stat text hard-codes ("Expeditions contain 1 Vaal Relic in Map")
+      // rolls 1-2, so the percent floor would turn a 2 into min 1 and filter nothing.
+      isFixedValue = value != null && !statTextById(id).includes('#')
     }
 
     // The shared-text boss-pool mod is identified by its suffix name; see BOSS_POOL_TABLET_MODS.
@@ -161,9 +169,8 @@ export function buildTabletFilters(ctx: MatchContext): StatFilter[] {
       min = value != null ? Math.floor(value * pct) : null
       max = null
     } else {
-      const isBeneficialNegative =
-        value != null && value < 0 && BENEFICIAL_NEGATIVE_KEYWORDS.some((p) => p.test(cleaned))
-      ;({ min, max } = computeValueBounds({ value, pct, isBeneficialNegative }))
+      const isBeneficialNegative = value != null && value < 0 && isBeneficialNegativeMod(cleaned)
+      ;({ min, max } = computeValueBounds({ value, pct, isBeneficialNegative, isFixedValue }))
     }
 
     out.push({

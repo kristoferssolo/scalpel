@@ -1,8 +1,9 @@
 import { join } from 'node:path'
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, type BrowserWindowConstructorOptions } from 'electron'
 import type { Rect } from './snap-canvas'
 import { desktop, type OverlayInteraction } from '../desktop'
-import { getGameTitleForVariant, platform } from '@scalpel/platform'
+import { OVERLAY_WINDOW_OPTS, platform } from '@scalpel/platform'
+import { GAME_TITLES } from '@shared/contracts/game-variant'
 import { getPoeVersion } from '../game-state'
 
 interface CreateOptions {
@@ -11,14 +12,24 @@ interface CreateOptions {
   interaction?: () => OverlayInteraction
 }
 
+/** Create a display-only overlay (snap guides, previews) that never takes focus.
+ *  macOS shows a window over a fullscreen game only if it is set up like the
+ *  interactive overlays. */
+export function createPassiveOverlayWindow(options: BrowserWindowConstructorOptions): BrowserWindow {
+  if (process.platform !== 'darwin') return new BrowserWindow({ ...OVERLAY_WINDOW_OPTS, ...options })
+  const { windowTracker } = platform()
+  const win = new BrowserWindow({ ...windowTracker.overlayWindowOptions(), ...options })
+  windowTracker.adoptOverlay(win)
+  return win
+}
+
 /** Create a BrowserWindow shaped like the main overlay (transparent, frameless,
  *  screen-saver level) and install opacity-based hide/show overrides so toggle
  *  cycles never trigger Windows zoom animation. Returns the window with .show
  *  /.hide /.isVisible already overridden. */
 export function createOverlayWindow({ htmlEntry, bounds, interaction }: CreateOptions): BrowserWindow {
-  const windowOptions = platform().windowTracker.overlayWindowOptions()
   const win = new BrowserWindow({
-    ...windowOptions,
+    ...platform().windowTracker.overlayWindowOptions(),
     width: bounds.width,
     height: bounds.height,
     x: bounds.x,
@@ -26,9 +37,6 @@ export function createOverlayWindow({ htmlEntry, bounds, interaction }: CreateOp
     backgroundColor: '#00000000',
     show: false,
     webPreferences: {
-      // Backends such as layer-shell need their own preferences (offscreen
-      // rendering); the host only adds its preload and safety settings.
-      ...windowOptions.webPreferences,
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -44,7 +52,14 @@ export function createOverlayWindow({ htmlEntry, bounds, interaction }: CreateOp
   if (process.env.ELECTRON_RENDERER_URL) {
     void win.loadURL(`${process.env.ELECTRON_RENDERER_URL}/${htmlEntry}`)
   } else {
-    void win.loadFile(join(__dirname, `../renderer/${htmlEntry}`))
+    // htmlEntry may carry a query ('page.html?x=1'); loadFile takes it separately.
+    const qi = htmlEntry.indexOf('?')
+    const file = qi === -1 ? htmlEntry : htmlEntry.slice(0, qi)
+    const query = qi === -1 ? '' : htmlEntry.slice(qi + 1)
+    void win.loadFile(
+      join(__dirname, `../renderer/${file}`),
+      query ? { query: Object.fromEntries(new URLSearchParams(query)) } : undefined,
+    )
   }
   return win
 }
@@ -72,7 +87,7 @@ function installOpacityHideShow(win: BrowserWindow, interaction: () => OverlayIn
     opacityHidden = true
   }
   win.show = (): void => {
-    platform().windowTracker.beforeOverlayShow(win, getGameTitleForVariant(getPoeVersion()))
+    platform().windowTracker.beforeOverlayShow(win, GAME_TITLES[getPoeVersion()])
     const bounds = process.platform === 'linux' ? win.getBounds() : null
     win.setOpacity(1)
     opacityHidden = false

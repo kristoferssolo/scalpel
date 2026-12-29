@@ -1,48 +1,69 @@
 import type { BrowserWindow } from 'electron'
-import { beforeEach, expect, it, vi } from 'vitest'
-import { __resetLinuxGameDisplayModeForTests, getLinuxGameDisplayModeStatus } from './linux/common/game-display-mode'
-
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const mock = vi.hoisted(() => ({
   display: vi.fn(),
-  rect: vi.fn(),
   link: vi.fn(),
   capture: vi.fn(),
-  on: vi.fn(),
-  toOverlay: vi.fn(),
+  isWlroots: vi.fn(() => false),
+  toOverlay: vi.fn(() => true),
+  ownsActiveWindow: vi.fn(() => true),
   toGame: vi.fn(),
   activateOverlay: vi.fn(),
   focusTarget: vi.fn(),
   setTargetTitles: vi.fn(),
+  targetHasFocus: true,
+  detachListeners: [] as Array<() => void>,
 }))
 vi.mock('electron-overlay-window', () => ({
   OVERLAY_WINDOW_OPTS: { transparent: true },
   OverlayController: {
     targetBounds: { x: 3840, y: 0, width: 3840, height: 2160 },
-    events: { on: mock.on },
+    get targetHasFocus() {
+      return mock.targetHasFocus
+    },
+    events: {
+      prependListener: (_event: string, fn: () => void) => mock.detachListeners.unshift(fn),
+    },
     attachByTitles: vi.fn(),
     setTargetTitles: mock.setTargetTitles,
     activateOverlay: mock.activateOverlay,
     focusTarget: mock.focusTarget,
   },
 }))
-// X11 computes DIP from the display scale factor; Windows uses Electron's API.
-vi.mock('electron', () => ({
-  screen: { getDisplayNearestPoint: mock.display, screenToDipRect: mock.rect },
-}))
+// Electron 32 exposes neither point nor rectangle DIP conversion on Linux.
+vi.mock('electron', () => ({ screen: { getDisplayNearestPoint: mock.display } }))
 vi.mock('./linux/common/x11-xwayland/transient', () => ({ linkX11Transient: mock.link }))
 vi.mock('./linux/common/x11-xwayland/active-window', () => ({
-  activeWindowHandoff: () => ({ toOverlay: mock.toOverlay, toGame: mock.toGame }),
+  activeWindowHandoff: () => ({
+    isWlroots: mock.isWlroots,
+    toOverlay: mock.toOverlay,
+    ownsActiveWindow: mock.ownsActiveWindow,
+    toGame: mock.toGame,
+  }),
 }))
 vi.mock('./common/electron-capture', () => ({ captureElectronGame: mock.capture }))
 import { createOverlayWindowBackend } from './overlay-window-backend'
 
 const handle = Buffer.from([1, 0, 0, 0])
-const win = { getNativeWindowHandle: () => handle } as unknown as BrowserWindow
+const makeWin = () =>
+  ({
+    getNativeWindowHandle: () => handle,
+    setIgnoreMouseEvents: vi.fn(),
+    hide: vi.fn(),
+    isDestroyed: () => false,
+    once: vi.fn(),
+  }) as unknown as BrowserWindow
+const win = makeWin()
 
 beforeEach(() => {
   vi.clearAllMocks()
-  __resetLinuxGameDisplayModeForTests()
+  mock.detachListeners.length = 0
+  mock.isWlroots.mockReturnValue(false)
+  mock.toOverlay.mockReturnValue(true)
+  mock.ownsActiveWindow.mockReturnValue(true)
+  mock.targetHasFocus = true
 })
+afterEach(() => vi.useRealTimers())
 
 it('converts an X11 rectangle without a Windows-only API', () => {
   mock.display.mockReturnValue({ scaleFactor: 2 })
@@ -63,17 +84,6 @@ it('preserves unscaled Linux bounds without DIP conversion APIs', () => {
     width: 3840,
     height: 2160,
   })
-})
-
-it('uses Electron conversion on Windows instead of the X11 scale factor', () => {
-  mock.rect.mockReturnValue({ x: 3840, y: 0, width: 1920, height: 1080 })
-  expect(createOverlayWindowBackend('windows').windowTracker.gameBounds()).toEqual({
-    x: 3840,
-    y: 0,
-    width: 1920,
-    height: 1080,
-  })
-  expect(mock.rect).toHaveBeenCalledWith(null, { x: 3840, y: 0, width: 3840, height: 2160 })
 })
 
 it('links an X11 overlay to the current game but no other native overlay', () => {
@@ -121,36 +131,51 @@ it('keeps native focus requests when the X11 binding fails', () => {
   expect(mock.activateOverlay).toHaveBeenCalled()
 })
 
-it('leaves the Windows overlay focus to the native tracker', () => {
-  const { windowTracker } = createOverlayWindowBackend('windows')
-  windowTracker.attach(win, ['Path of Exile'])
-  windowTracker.activateOverlay()
-  windowTracker.focusTarget()
-  expect(mock.toOverlay).not.toHaveBeenCalled()
-  expect(mock.toGame).not.toHaveBeenCalled()
-})
-
 it('leaves overlay window options to the native tracker', () => {
   expect(createOverlayWindowBackend('x11').windowTracker.overlayWindowOptions()).toEqual({ transparent: true })
 })
 
 it('captures through Electron, keeping the caller options', async () => {
   await createOverlayWindowBackend('windows').capture.captureGame({ skipFocusGate: true })
-  expect(mock.capture).toHaveBeenCalledWith(
-    { skipFocusGate: true },
-    expect.objectContaining({ point: expect.any(Function) }),
-  )
+  expect(mock.capture).toHaveBeenCalledWith({ skipFocusGate: true })
 })
 
-it('reports the X11 game mode on attach only for the native X11 backend', () => {
-  createOverlayWindowBackend('x11')
-  const attach = mock.on.mock.calls.find(([event]) => event === 'attach')?.[1] as (() => void) | undefined
-  expect(typeof attach).toBe('function')
-  attach?.()
-  expect(getLinuxGameDisplayModeStatus()).toMatchObject({ detected: 'x11', source: 'x11-geometry' })
+it('skips native X input focus on wlroots, keeps overlayActive while owned, and restores on focusTarget', () => {
+  mock.isWlroots.mockReturnValue(true)
+  const overlayWin = makeWin()
+  const { windowTracker } = createOverlayWindowBackend('x11')
+  windowTracker.attach(overlayWin, ['Path of Exile'])
 
-  __resetLinuxGameDisplayModeForTests()
-  mock.on.mockClear()
-  createOverlayWindowBackend('windows')
-  expect(mock.on).not.toHaveBeenCalled()
+  windowTracker.activateOverlay()
+  expect(mock.activateOverlay).not.toHaveBeenCalled()
+  expect(overlayWin.setIgnoreMouseEvents).toHaveBeenCalledWith(false)
+  expect(mock.toOverlay).toHaveBeenCalledWith(1, ['Path of Exile'])
+  expect(windowTracker.overlayActive()).toBe(true)
+
+  windowTracker.focusTarget()
+  expect(mock.focusTarget).not.toHaveBeenCalled()
+  expect(overlayWin.setIgnoreMouseEvents).toHaveBeenCalledWith(true)
+  expect(mock.toGame).toHaveBeenCalledOnce()
+  expect(windowTracker.overlayActive()).toBe(false)
+})
+
+it('hides the wlroots overlay when another app takes focus or the game detaches', async () => {
+  vi.useFakeTimers()
+  mock.isWlroots.mockReturnValue(true)
+  const overlayWin = makeWin()
+  const { windowTracker } = createOverlayWindowBackend('x11')
+  windowTracker.attach(overlayWin, ['Path of Exile'])
+
+  windowTracker.activateOverlay()
+  mock.targetHasFocus = false
+  mock.ownsActiveWindow.mockReturnValue(false)
+  await vi.advanceTimersByTimeAsync(200)
+  expect(windowTracker.overlayActive()).toBe(false)
+  expect(overlayWin.hide).toHaveBeenCalledOnce()
+
+  mock.ownsActiveWindow.mockReturnValue(true)
+  windowTracker.activateOverlay()
+  for (const fn of mock.detachListeners) fn()
+  expect(windowTracker.overlayActive()).toBe(false)
+  expect(mock.toGame).toHaveBeenCalledOnce()
 })

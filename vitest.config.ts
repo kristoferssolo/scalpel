@@ -22,14 +22,20 @@ export default defineConfig({
       'packages/stream-contract/src/**/*.test.ts',
       'packages/stream-viewer/src/**/*.test.ts',
       'packages/stream-viewer/src/**/*.test.tsx',
+      'packages/trade-extension/src/**/*.test.ts',
+      'packages/trade-extension/src/**/*.test.tsx',
     ],
     exclude: ['node_modules', 'out', 'dist'],
     passWithNoTests: true,
     environmentMatchGlobs: [
       ['src/renderer/**/*.test.tsx', 'jsdom'],
+      ['packages/trade-extension/src/**/*.test.tsx', 'jsdom'],
       ['src/**/*.test.ts', 'node'],
       ['scripts/**/*.test.mjs', 'node'],
     ],
+    // The icon barrel re-exports ~2,650 one-icon files, and every isolated jsdom test
+    // file that touches it reads them all again. Pre-bundling makes that one file.
+    deps: { optimizer: { client: { enabled: true, include: ['@icon-park/react'] } } },
     setupFiles: ['src/renderer/test-setup.ts'],
   },
   assetsInclude: ['**/*.png', '**/*.jpg', '**/*.svg'],

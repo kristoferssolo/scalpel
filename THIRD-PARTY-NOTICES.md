@@ -16,6 +16,10 @@ Scalpel includes the following third-party software and data:
 
 - Scalpel matches the [RePoE modifier data](https://repoe-fork.github.io/) to poe.re modifier IDs to display base map bonuses. The bundled table is `src/shared/data/regex/map-rewards.json`.
 
+### ExileData waystone modifiers
+
+- Scalpel matches [ExileData PoE2 modifiers](https://docs.exiledata.dev/downloads) to poe2.re affixes to display base waystone bonuses. The bundled table is `src/shared/data/regex/waystone-rewards.json`. Scalpel assigns its own danger estimates.
+
 ### poe.ninja
 
 - Source: https://poe.ninja
@@ -54,17 +58,62 @@ Scalpel includes the following third-party software and data:
 - License: MIT
 - Files: `src/shared/data/economy/div-cards.json`, `div-maps.json`, `div-globals.json`
 
+### Item mod data of Scalpel Trade
+
+- Files: `mod-pools-poe1.json`, `mod-pools-poe2.json`, built every day by `scripts/build-mod-pools.mjs` and
+  published on the branch `mod-data` of this repository, where the extension downloads them. The extension ships the
+  license texts in its own `packages/trade-extension/public/THIRD-PARTY-NOTICES.txt`.
+- RePoE-fork: mods, base items, stat translations and crafting. Source: https://repoe-fork.github.io/. License: MIT
+- Path of Building Community: uniques, and the trade site's id of each stat. Sources:
+  https://github.com/PathOfBuildingCommunity/PathOfBuilding and
+  https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2. License: MIT
+- pathofexile.com: the stat list of the trade site, from its public API (`/api/trade/data/stats`,
+  `/api/trade2/data/stats`). The build saves it on `mod-data` too, for a later build that the site refuses.
+- Sidekick (Sidekick-Poe/Sidekick): the item categories of the trade site, and its stat list when the build can't reach
+  the site. Source: https://github.com/Sidekick-Poe/Sidekick. License: MIT
+- poedb.tw and poe2db.tw: which item classes can have the mods that have no spawn weights
+  (`scripts/mod-pools/slots.json`), and which uniques a Vaal Cultivation Orb can put which mods on
+  (`scripts/mod-pools/cultivated.json`). Both were read once, on 2026-12-27. Only these facts are used, none of the text.
+
 ### Path of Building Community, PoE2 (PathOfBuildingCommunity/PathOfBuilding-PoE2)
 
 - Source: https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2
 - License: MIT
 - Files: `packages/stream-viewer/src/assets/item-frame/` (item tooltip header and separator art)
+- Also: the passive tree data (`TreeData/<version>/tree.json`) that `packages/stream-viewer/scripts/sync-tree.mjs`
+  trims and hosts on live.scalpel.fourth.party for Scalpel Stream's Tree tab
+
+### PoB Redux (juddisjudd/pob-redux)
+
+- Source: https://github.com/juddisjudd/pob-redux
+- License: MIT, Copyright (c) 2026 Judd (full text in `packages/stream-viewer/src/tree/LICENSE-pob-redux.txt`)
+- Files: `packages/stream-viewer/src/tree/` (passive tree model, scene and WebGL renderer, ported to the stream viewer),
+  `packages/stream-viewer/src/assets/pob-redux-logo.png` (its icon, for the credit on the tree)
+- Also: its published passive tree art, hosted on live.scalpel.fourth.party by the same script. The art is Grinding
+  Gear Games'.
+
+### Path of Exile 2 passive tree export (grindinggear/poe2-skilltree-export)
+
+- Source: https://github.com/grindinggear/poe2-skilltree-export (Grinding Gear Games' official data export)
+- License: none stated
+- Files: `src/shared/data/stream/keystones-poe2.json` (keystone names and stat lines)
 
 ### Awakened PoE Trade (SnosMe/awakened-poe-trade)
 
 - Source: https://github.com/SnosMe/awakened-poe-trade
 - License: MIT
 - Files: `src/shared/data/items/related-items.json`
+
+### Better Trading (exile-center/better-trading)
+
+- Source: https://github.com/exile-center/better-trading
+- License: MIT, Copyright (c) 2026 Exile Center
+- Files: `packages/trade-extension/src/assets/folder-icons/` (bookmark folder icons; full license text in
+  `LICENSE-better-trading.md` there). The trade extension's bookmark backup format and its sidebar
+  behavior are ported from Better Trading by intent. The built extension ships those icons
+  (`folder-icons/*.png`) and carries this credit and the MIT text in its own
+  `THIRD-PARTY-NOTICES.txt` (`packages/trade-extension/public/`), together with the notices for the
+  packages it bundles (React, zustand, IconPark).
 
 ---
 

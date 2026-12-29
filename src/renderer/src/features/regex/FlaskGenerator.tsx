@@ -10,13 +10,15 @@ import { ScrubInput } from '../../components/primitives/ScrubInput'
 import { Toggle } from '../../components/Toggle'
 import { ErrorBanner } from '../../components/ErrorBanner'
 import { InfoChip } from '../../shared/InfoChip'
+import { m } from '@shared/paraglide/messages.js'
 import type { RegexPreset, RegexPresetTag } from '@shared/types'
 import type { GeneratorHandle, GeneratorProps } from './generator-types'
 import type { ModGroup } from './ModList'
 
-// Accent color used for flask selection tinting.
-const FLASK_ACCENT = '#c8a96e'
-const FLASK_SELECTED_TINT = 'rgba(200,169,110,0.13)'
+// Saved with each preset and rendered with an alpha suffix, so it has to stay a hex.
+const FLASK_TAG_COLOR = '#c8a96e'
+const FLASK_ACCENT = 'var(--accent)'
+const FLASK_SELECTED_TINT = 'color-mix(in srgb, var(--accent) 13%, transparent)'
 
 // Build grouped mod lists for prefix or suffix tabs. Pure function - safe to memoize.
 function buildFlaskGroups(
@@ -222,10 +224,10 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
       tags.push({ text: getFlaskModTag(desc), color, source: 'flask', sourceId: desc })
     }
 
-    if (flaskHighestOnly) tags.push({ text: 'highest level', color: FLASK_ACCENT })
-    if (matchBoth) tags.push({ text: 'both required', color: FLASK_ACCENT })
-    if (matchOpen) tags.push({ text: 'open affixes', color: FLASK_ACCENT })
-    if (ignoreEffectTiers) tags.push({ text: 'ignore-eff-tiers', color: FLASK_ACCENT })
+    if (flaskHighestOnly) tags.push({ text: 'highest level', color: FLASK_TAG_COLOR })
+    if (matchBoth) tags.push({ text: 'both required', color: FLASK_TAG_COLOR })
+    if (matchOpen) tags.push({ text: 'open affixes', color: FLASK_TAG_COLOR })
+    if (ignoreEffectTiers) tags.push({ text: 'ignore-eff-tiers', color: FLASK_TAG_COLOR })
 
     onAutoTagsChangeRef.current(tags)
   }, [selectedPrefix, selectedSuffix, flaskHighestOnly, matchBoth, matchOpen, ignoreEffectTiers])
@@ -290,7 +292,7 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
           <FilterChip
             label={
               <>
-                <Search size={12} theme="outline" fill="currentColor" /> Search
+                <Search size={12} theme="outline" fill="currentColor" /> {m.regex_search_chip()}
               </>
             }
             active={searchOpen}
@@ -317,7 +319,7 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
           <div className="relative">
             <input
               type="text"
-              placeholder="Search mods..."
+              placeholder={m.regex_search_mods_placeholder()}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full text-[11px] bg-black/30 rounded px-2 py-[5px] border-none pr-6"
@@ -369,7 +371,13 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
                 if (!isActive) e.currentTarget.style.background = 'transparent'
               }}
             >
-              <span>{t === 'qualifiers' ? 'Qualifiers' : t === 'prefix' ? 'Prefix' : 'Suffix'}</span>
+              <span>
+                {t === 'qualifiers'
+                  ? m.regex_subtab_qualifiers()
+                  : t === 'prefix'
+                    ? m.regex_subtab_prefix()
+                    : m.regex_subtab_suffix()}
+              </span>
               {count > 0 && (
                 <span style={{ transform: 'translateY(1px)' }}>
                   <InfoChip color={FLASK_ACCENT}>
@@ -392,7 +400,7 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
       >
         {(tab === 'prefix' || tab === 'suffix') && (
           <FilterChip
-            label="Highest Level Only"
+            label={m.regex_flask_highest_only()}
             active={flaskHighestOnly}
             onClick={() => setFlaskHighestOnly((v) => !v)}
           />
@@ -408,7 +416,7 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
             style={{ background: 'rgba(255,255,255,0.02)' }}
           >
             <span className="text-[11px] flex-1" style={{ color: 'var(--text-dim)' }}>
-              Flask item level
+              {m.regex_flask_ilevel()}
             </span>
             <ScrubInput value={ilevel} onChange={(val) => setIlevel(val ?? 85)} min={1} max={86} defaultValue={85} />
           </div>
@@ -420,7 +428,7 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
             onClick={() => setMatchBoth((v) => !v)}
           >
             <span className="text-[11px] flex-1" style={{ color: 'var(--text-dim)' }}>
-              Require that both prefix and suffix match
+              {m.regex_flask_match_both()}
             </span>
             <div onClick={(e) => e.stopPropagation()}>
               <Toggle checked={matchBoth} onChange={setMatchBoth} />
@@ -432,7 +440,7 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
             onClick={() => setMatchOpen((v) => !v)}
           >
             <span className="text-[11px] flex-1" style={{ color: 'var(--text-dim)' }}>
-              Match open prefix or open suffix
+              {m.regex_flask_match_open()}
             </span>
             <div onClick={(e) => e.stopPropagation()}>
               <Toggle checked={matchOpen} onChange={setMatchOpen} />
@@ -444,7 +452,7 @@ export const FlaskGenerator = forwardRef<GeneratorHandle, GeneratorProps>(functi
             onClick={() => setIgnoreEffectTiers((v) => !v)}
           >
             <span className="text-[11px] flex-1" style={{ color: 'var(--text-dim)' }}>
-              Ignore tier for increased effect flasks (useful when rolling flasks for Mageblood)
+              {m.regex_flask_ignore_tiers()}
             </span>
             <div onClick={(e) => e.stopPropagation()}>
               <Toggle checked={ignoreEffectTiers} onChange={setIgnoreEffectTiers} />

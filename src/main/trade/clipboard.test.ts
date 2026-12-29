@@ -738,6 +738,48 @@ describe('parseItemText', () => {
       expect(item.vaalGem).toBeFalsy()
     })
 
+    it('parses a PoE2 Skills-panel meta gem copy that has no Item Class line', () => {
+      const text = [
+        'Rarity: Gem',
+        'Cast on Elemental Ailment',
+        '--------',
+        'Buff, Persistent, Trigger, Lightning, Cold, Fire, Meta',
+        'Level: 18',
+        'Quality: +20% (augmented)',
+        'Reservation: 100 Spirit',
+        '--------',
+        'Requires: Level 78, 137 (unmet) Int',
+        '--------',
+        'Sockets: G G G G G ',
+        '--------',
+        'While active, gains Energy when you Freeze, Shock, or Ignite enemies, and triggers socketed spells on reaching maximum Energy.',
+        '--------',
+        '66% increased Energy gained',
+        'Triggers all Socketed Spells and loses all Energy on reaching maximum Energy',
+        '--------',
+        'Support',
+        '--------',
+        'Has 10 maximum Energy per 0.1 seconds of base cast time of Socketed Spells',
+      ].join('\n')
+      const item = parseItemText(text)!
+      expect(item.itemClass).toBe('Skill Gems')
+      expect(item.name).toBe('Cast on Elemental Ailment')
+      expect(item.baseType).toBe('Cast on Elemental Ailment')
+      expect(item.gemLevel).toBe(18)
+      expect(item.quality).toBe(20)
+    })
+
+    it('infers Support Gems for a class-less gem copy tagged Support', () => {
+      const text = ['Rarity: Gem', 'Martial Tempo', '--------', 'Support, Attack', 'Level: 1'].join('\n')
+      expect(parseItemText(text)!.itemClass).toBe('Support Gems')
+    })
+
+    it('still rejects a class-less copy that is not a gem', () => {
+      expect(
+        parseItemText(['Rarity: Rare', 'Doom Shell', 'Astral Plate', '--------', 'Item Level: 86'].join('\n')),
+      ).toBeNull()
+    })
+
     it('parses a Map with tier', () => {
       const text = [
         'Item Class: Maps',
@@ -1151,6 +1193,39 @@ describe('parseItemText', () => {
       const item = parseItemText(text)!
       expect(item.physDamageMin).toBe(425)
       expect(item.physDamageMax).toBe(1148)
+    })
+
+    it.each([
+      ['commas', ','],
+      ['plain spaces', ' '],
+      ['non-breaking spaces', '\u00A0'],
+      ['narrow non-breaking spaces', '\u202F'],
+      ['periods', '.'],
+    ])('parses weapon damage and defences over 999 grouped with %s', (_label, sep) => {
+      const text = [
+        'Item Class: Two Hand Maces',
+        'Rarity: Unique',
+        'The Hammer of Faith',
+        'Giant Maul',
+        '--------',
+        'Quality: +30% (augmented)',
+        `Physical Damage: 677-1${sep}016 (augmented)`,
+        `Elemental Damage: 1-20 (augmented), 500-1${sep}500 (augmented)`,
+        `Chaos Damage: 1${sep}000-2${sep}000 (augmented)`,
+        `Armour: 1${sep}234 (augmented)`,
+        'Critical Hit Chance: 5.00%',
+        'Attacks per Second: 0.90 (augmented)',
+        '--------',
+        'Item Level: 79',
+      ].join('\n')
+
+      const item = parseItemText(text)!
+      expect(item.physDamageMin).toBe(677)
+      expect(item.physDamageMax).toBe(1016)
+      expect(item.eleDamageAvg).toBe(1010.5)
+      expect(item.chaosDamageAvg).toBe(1500)
+      expect(item.armour).toBe(1234)
+      expect(item.attacksPerSecond).toBe(0.9)
     })
 
     it('sums PoE2 per-color elemental damage lines into eleDamageAvg', () => {
@@ -2803,6 +2878,79 @@ describe('parseItemText', () => {
       expect(item.explicits).toEqual([])
     })
 
+    // Plain-copy rolls with no "+N" / "N%" shape were dropped as flavour by the
+    // generic section scan (#699 sweep). Texts from live Covens listings.
+    it('reads a value-less plain-format roll as an implicit', () => {
+      const item = parseItemText(
+        [
+          'Item Class: Viscera',
+          "Greater Incarnation of Fear's Head",
+          '--------',
+          'Head',
+          '--------',
+          'Item Level: 87',
+          '--------',
+          'Your Chaos Damage can Freeze',
+          '--------',
+          'Take this to the Wickerman in a town or hideout to attach it.',
+        ].join('\n'),
+      )!
+
+      expect(item.implicits).toEqual(['Your Chaos Damage can Freeze'])
+      expect(item.explicits).toEqual([])
+    })
+
+    it('reads a bare-integer plain-format roll past a Requirements section', () => {
+      const item = parseItemText(
+        [
+          'Item Class: Viscera',
+          'Spiked Carapace',
+          '--------',
+          'Torso',
+          '--------',
+          'Requirements:',
+          'Level: 54',
+          '--------',
+          'Item Level: 75',
+          '--------',
+          'Reflects 467 Cold Damage to Melee Attackers',
+          '--------',
+          'Take this to the Wickerman in a town or hideout to attach it.',
+          '--------',
+          'Note: ~b/o 1 alch',
+        ].join('\n'),
+      )!
+
+      expect(item.implicits).toEqual(['Reflects 467 Cold Damage to Melee Attackers'])
+    })
+
+    it("reads a unique's rolls and not its flavour text", () => {
+      const item = parseItemText(
+        [
+          'Item Class: Viscera',
+          "Coven Queen's Crown",
+          '--------',
+          'Head',
+          '--------',
+          'Item Level: 85',
+          '--------',
+          '6% additional Physical Damage Reduction',
+          'Hits have 13% chance to treat Enemy Monster Cold Resistance values as inverted',
+          '--------',
+          'Sinew cleft from bone, the crown was placed atop her head,',
+          'eyes alight with shadow.',
+          '--------',
+          'Take this to the Wickerman in a town or hideout to attach it.',
+        ].join('\n'),
+      )!
+
+      expect(item.implicits.filter((l) => !l.includes('\n'))).toEqual([
+        '6% additional Physical Damage Reduction',
+        'Hits have 13% chance to treat Enemy Monster Cold Resistance values as inverted',
+      ])
+      expect(item.implicits.some((l) => l.includes('Sinew'))).toBe(false)
+    })
+
     it('lands on the filter block that names the base without its tier prefix', () => {
       const filter = parseFilterFile(
         'viscera.filter',
@@ -2822,5 +2970,38 @@ describe('parseItemText', () => {
 
       expect(match?.block.tierTag?.tier).toBe('t4')
     })
+  })
+})
+
+describe('weapon-type header line (#697)', () => {
+  it('skips the bare "Bow" header but keeps mods that start with "Bow"', () => {
+    const text = [
+      'Item Class: Bows',
+      'Rarity: Rare',
+      'Hate Thirst',
+      'Spine Bow',
+      '--------',
+      'Bow',
+      'Physical Damage: 40-120',
+      'Critical Strike Chance: 6.00%',
+      'Attacks per Second: 1.40',
+      '--------',
+      'Requirements:',
+      'Level: 64',
+      'Dex: 212',
+      '--------',
+      'Sockets: G-G-G ',
+      '--------',
+      'Item Level: 84',
+      '--------',
+      'Bow Attacks fire an additional Arrow',
+      '120% increased Physical Damage',
+      '+25% to Global Critical Strike Multiplier',
+    ].join('\n')
+    expect(parseItemText(text)?.explicits).toEqual([
+      'Bow Attacks fire an additional Arrow',
+      '120% increased Physical Damage',
+      '+25% to Global Critical Strike Multiplier',
+    ])
   })
 })

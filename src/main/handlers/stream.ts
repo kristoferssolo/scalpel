@@ -1,4 +1,3 @@
-import type { ProfileState } from '@scalpel/stream-contract'
 import { IPC_CHANNELS } from '@shared/contracts/ipc'
 import type { StreamOverview } from '@shared/contracts/stream'
 import type { AppSettings } from '@shared/types'
@@ -33,10 +32,13 @@ export function registerStreamHandlers(store: Store<AppSettings>): void {
   ipcMain.handle(CH.DISABLE, () => rt.disable())
   ipcMain.handle(CH.DELETE_PROFILE, () => rt.deleteProfile())
   ipcMain.handle(CH.PAIRING_CODE, () => rt.pairingCode())
-  ipcMain.handle(CH.SET_STATE, (_evt, state: ProfileState) => rt.setState(state))
   ipcMain.handle(CH.UPDATE_SETTINGS, (_evt, patch: StreamSettingsPatch) => rt.updateSettings(patch ?? {}))
   ipcMain.handle(CH.PUSH_NOW, () => rt.pushNow())
   ipcMain.handle(CH.LIST_CHARACTERS, () => rt.listCharacters())
+  ipcMain.handle(CH.CLEAR_CAPTURED_GEAR, () => rt.clearCapturedGear())
+  ipcMain.handle(CH.SET_CHARACTER_KEY, (_evt, key: string | null) =>
+    rt.setCharacterKey(typeof key === 'string' ? key : null),
+  )
 
   // net.fetch needs a ready app; the publisher's first cycle may fetch.
   void app.whenReady().then(() => rt.publisher.start())

@@ -1,15 +1,13 @@
-import { createHash } from 'node:crypto'
 import { desktop } from './desktop'
 import { screen } from 'electron'
 import { platform } from '@scalpel/platform'
 import type Store from 'electron-store'
 import { isTownOrHideout } from '@shared/is-town-or-hideout'
 import { IPC_CHANNELS } from '@shared/contracts/ipc'
-import type { AppSettings, OverlayData, PoeItem } from '@shared/types'
+import type { AppSettings, ItemView, OverlayData, PoeItem } from '@shared/types'
 import { buildTierGroup } from './filter/tier-group'
 import { getCurrentZone } from './client-log'
 import { snapshotClipboard } from './clipboard-preserve'
-import { recordMainBreadcrumb, recordMainDiagnostic } from './diagnostics'
 import { getProfileBackedSetting } from './profiles/profile-settings'
 import {
   findMatchingBlocks,
@@ -53,7 +51,7 @@ export function setEvaluationStore(s: Store<AppSettings>): void {
   storeRef = s
 }
 
-function applyZoneAreaLevel(item: PoeItem): PoeItem {
+export function applyZoneAreaLevel(item: PoeItem): PoeItem {
   if (!storeRef?.get('useCurrentZoneAreaLevel')) return item
   const zone = getCurrentZone()
   if (!zone) return item
@@ -77,7 +75,11 @@ export function clearLastEvaluatedItem(): void {
   lastEvaluatedItem = null
 }
 
-export function evaluateAndSend(item: PoeItem): void {
+/** Evaluate `item` and send it to the overlay. `view` is the tab the user asked for
+ *  and travels with the item, so a request can't outlive the press that made it.
+ *  Leave it out for a refresh (an edit, a filter reload): the panel updates in place,
+ *  and a closed one stays closed. */
+export function evaluateAndSend(item: PoeItem, view?: ItemView): void {
   lastEvaluatedItem = item
   const effective = applyZoneAreaLevel(item)
   const currentFilter = getCurrentFilter()
@@ -144,7 +146,7 @@ export function evaluateAndSend(item: PoeItem): void {
             ? 'left'
             : 'right'
     win.webContents.send('cursor-side', side)
-    win.webContents.send('overlay-data', payload)
+    win.webContents.send('overlay-data', payload, view)
   }
 }
 
@@ -174,12 +176,15 @@ export async function preloadPriceCheck(item: PoeItem, store: Store<AppSettings>
 
   const divinePrice = lookupPrice('Divine Orb', 'Divine Orb')
   const chaosPerDivine = divinePrice?.chaosValue ?? 0
+  // PoE2's chaosValue counts exalted orbs, so its actual chaos rate comes off Chaos Orb.
+  const chaosOrbInDivine = getPoeVersion() === 2 ? lookupPrice('Chaos Orb', 'Chaos Orb')?.divineValue : undefined
   getOverlayWindow()?.webContents.send(IPC_CHANNELS.OVERLAY.PRICE_CHECK_EVENT, {
     item,
     priceInfo,
     statFilters,
     league,
     chaosPerDivine,
+    poe2ChaosPerDivine: chaosOrbInDivine ? 1 / chaosOrbInDivine : undefined,
     divineGraph: divinePrice?.graph,
     sessionId,
     learnedDecisions,
@@ -191,41 +196,14 @@ export async function preloadPriceCheck(item: PoeItem, store: Store<AppSettings>
 
 let hotkeyProcessing = false
 let consecutiveClipboardFailures = 0
-let clipboardFlowSeq = 0
-
-/** Debug trace for the hotkey -> Ctrl+C -> clipboard flow. Logs sizes and a
- *  short hash only; item text never lands in diagnostics. */
-function recordClipboardFlow(message: () => string): void {
-  recordMainBreadcrumb(() => `clipboard flow ${message()}`, 'debug')
-}
-
-function clipboardSummary(text: string): string {
-  if (!text) return 'chars=0 lines=0 sha=empty'
-  const sha = createHash('sha256').update(text).digest('hex').slice(0, 8)
-  return `chars=${text.length} lines=${text.split('\n').length} sha=${sha}`
-}
-
-interface ClipboardFlow {
-  id: number
-  stage: string
-  startedAt: number
-}
-
-const flowLabel = (flow: ClipboardFlow): string => `#${flow.id} ${flow.stage} +${Date.now() - flow.startedAt}ms`
 
 /** Poll the clipboard for a parseable item, giving PoE `tries` x 50ms to land it. */
-async function pollClipboardForItem(tries: number, flow?: ClipboardFlow): Promise<PoeItem | null> {
+async function pollClipboardForItem(tries: number): Promise<PoeItem | null> {
   for (let i = 0; i < tries; i++) {
-    const text = platform().clipboard.readText()
-    const item = parseItemText(text)
-    if (item) {
-      if (flow) recordClipboardFlow(() => `${flowLabel(flow)} ok attempt=${i + 1}/${tries} ${clipboardSummary(text)}`)
-      return item
-    }
-    if (flow && i === 0) recordClipboardFlow(() => `${flowLabel(flow)} first-read ${clipboardSummary(text)}`)
+    const item = parseItemText(platform().clipboard.readText())
+    if (item) return item
     await new Promise((r) => setTimeout(r, 50))
   }
-  if (flow) recordClipboardFlow(() => `${flowLabel(flow)} miss attempts=${tries}`)
   return null
 }
 
@@ -247,11 +225,7 @@ async function captureItemFromClipboard(
   opts?: { showOverlay?: boolean },
 ): Promise<PoeItem | null> {
   const showOverlayFlag = opts?.showOverlay ?? true
-  const flow: ClipboardFlow = { id: ++clipboardFlowSeq, stage: 'capture', startedAt: Date.now() }
   const restoreClip = snapshotClipboard()
-  recordClipboardFlow(
-    () => `#${flow.id} start showOverlay=${showOverlayFlag} targetFocus=${platform().windowTracker.targetHasFocus}`,
-  )
 
   let item: PoeItem | null = null
   // Focusing the game and injecting keys are both native calls that can throw.
@@ -265,9 +239,8 @@ async function captureItemFromClipboard(
     const withAlt = advancedCopyTracker.needsAlt()
     platform().clipboard.clear()
     await sendCtrlCToPoE({ withAlt })
-    recordClipboardFlow(() => `${flowLabel(flow)} copy-sent withAlt=${withAlt}`)
 
-    item = await pollClipboardForItem(3, { ...flow, stage: 'primary' })
+    item = await pollClipboardForItem(3)
 
     // Fallback for windowed mode
     if (!item) {
@@ -275,7 +248,7 @@ async function captureItemFromClipboard(
       focusGameWindow()
       await new Promise((r) => setTimeout(r, 50))
       await sendCtrlCToPoE({ withAlt })
-      item = await pollClipboardForItem(10, { ...flow, stage: 'fallback' })
+      item = await pollClipboardForItem(10)
     }
 
     // A modded item that came back without advanced-mod headers means this client
@@ -285,7 +258,7 @@ async function captureItemFromClipboard(
     if (item && advancedCopyTracker.shouldProbe(item)) {
       platform().clipboard.clear()
       await sendCtrlCToPoE({ withAlt: true })
-      item = advancedCopyTracker.recordProbe(await pollClipboardForItem(3, { ...flow, stage: 'probe' })) ?? item
+      item = advancedCopyTracker.recordProbe(await pollClipboardForItem(3)) ?? item
     }
   } finally {
     restoreClip()
@@ -293,7 +266,6 @@ async function captureItemFromClipboard(
 
   if (!item) {
     consecutiveClipboardFailures++
-    recordClipboardFlow(() => `${flowLabel(flow)} result=no-item failures=${consecutiveClipboardFailures}`)
     if (consecutiveClipboardFailures >= 3 && !isElevated()) {
       getOverlayWindow()?.webContents.send('elevation-hint')
     }
@@ -303,7 +275,6 @@ async function captureItemFromClipboard(
   }
 
   consecutiveClipboardFailures = 0
-  recordClipboardFlow(() => `${flowLabel(flow)} result=item rarity=${item.rarity}`)
   return item
 }
 
@@ -320,7 +291,7 @@ async function captureItemFromClipboard(
  *
  * `opts.dispatch` defaults to true. When explicitly false, this is a private read:
  * the item is captured and returned to the caller alone. `evaluateAndSend` (which
- * pushes `overlay-data` and hijacks the main overlay's view to 'item') and
+ * pushes `overlay-data` and moves the main overlay to `opts.view`, 'item' by default) and
  * `preloadPriceCheck` (which warms the price-check pipeline) are both skipped, and
  * since nothing is evaluated against a filter, the no-filter early return does not
  * apply either - no filter needs to be loaded, and `no-filter-loaded` is not sent.
@@ -328,7 +299,7 @@ async function captureItemFromClipboard(
 export async function runMainHotkeyFlow(
   store: Store<AppSettings>,
   isElevated: () => boolean,
-  opts?: { showOverlay?: boolean; dispatch?: boolean },
+  opts?: { showOverlay?: boolean; dispatch?: boolean; view?: ItemView },
 ): Promise<PoeItem | null> {
   const showOverlayFlag = opts?.showOverlay ?? true
   const dispatchFlag = opts?.dispatch ?? true
@@ -346,28 +317,27 @@ export async function runMainHotkeyFlow(
   if (!item) return null
 
   if (dispatchFlag) {
-    evaluateAndSend(item)
+    // Without the overlay there is no view to pick: it must not appear on its own.
+    evaluateAndSend(item, showOverlayFlag ? (opts?.view ?? 'item') : undefined)
     preloadPriceCheck(item, store)
   }
   if (showOverlayFlag) showOverlay()
   return item
 }
 
-export function createHotkeyHandler(store: Store<AppSettings>, isElevated: () => boolean): () => Promise<void> {
-  return async function onHotkeyFired(): Promise<void> {
+export function createHotkeyHandler(
+  store: Store<AppSettings>,
+  isElevated: () => boolean,
+): (view?: ItemView) => Promise<void> {
+  return async function onHotkeyFired(view = 'item'): Promise<void> {
     if (hotkeyProcessing) return
     hotkeyProcessing = true
 
     try {
       lastCursorX = desktop.getCursorScreenPoint()?.x ?? lastCursorX
 
-      // Flag the next overlay-data as "came from the filter hotkey" so the renderer
-      // forces the item view, even when the user was on pricecheck/audit with the
-      // same item already loaded (cache hit -> no view change without this).
-      getOverlayWindow()?.webContents.send('filter-hotkey-open')
-      await runMainHotkeyFlow(store, isElevated)
+      await runMainHotkeyFlow(store, isElevated, { view })
     } catch (err) {
-      recordMainDiagnostic('hotkey-flow', err)
       console.error('[hotkey] Error during hotkey processing:', err)
     } finally {
       hotkeyProcessing = false
@@ -381,6 +351,7 @@ export async function runPriceCheck(item: PoeItem, store: Store<AppSettings>): P
   getOverlayWindow()?.webContents.send(IPC_CHANNELS.OVERLAY.PRICE_CHECK_OPEN_EVENT)
   await preloadPriceCheck(item, store)
   showOverlay()
+  // No view: the event above already switched, and the user may have moved on since.
   if (getCurrentFilter()) evaluateAndSend(item)
 }
 
@@ -397,7 +368,6 @@ export function createPriceCheckHandler(store: Store<AppSettings>, isElevated: (
 
       await runPriceCheck(item, store)
     } catch (err) {
-      recordMainDiagnostic('hotkey-flow', err)
       console.error('[hotkey] Error during price check processing:', err)
     } finally {
       hotkeyProcessing = false

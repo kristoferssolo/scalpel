@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CloseSmall, Copy } from '@icon-park/react'
+import { CloseSmall, Copy, Star } from '@icon-park/react'
+import { m } from '@shared/paraglide/messages.js'
 import type { RegexPreset } from '@shared/types'
 import type { GeneratorKey } from './generator-types'
 import { prettyHotkey } from '../../components/primitives/hotkey-utils'
-import { textColorForBg } from '../../shared/regex-preset-colors'
+import { needsChipBorder, textColorForBg } from '../../shared/regex-preset-colors'
 
 const FADE = 16
 
@@ -18,6 +19,7 @@ interface SavedPresetsGridProps {
   deletePreset: (id: string) => void
   /** Save a copy of the preset and open the copy for editing. */
   duplicatePreset: (preset: RegexPreset) => void
+  toggleFavorite: (preset: RegexPreset) => void
   /** Returns a hotkey accelerator string if the preset has a bound macro, else undefined. */
   boundHotkeyFor: (preset: RegexPreset) => string | undefined
 }
@@ -32,6 +34,7 @@ export function SavedPresetsGrid({
   loadPreset,
   deletePreset,
   duplicatePreset,
+  toggleFavorite,
   boundHotkeyFor,
 }: SavedPresetsGridProps): JSX.Element | null {
   const filtered = presets.filter((p) => (p.generator ?? 'maps') === generator)
@@ -84,7 +87,7 @@ export function SavedPresetsGrid({
   return (
     <div className="border-b border-border bg-bg-card py-2">
       <span className="text-[9px] text-text-dim font-semibold uppercase tracking-wider ml-3 mb-1 block">
-        Saved Regex
+        {m.regex_saved_grid_heading()}
       </span>
       <div
         ref={scrollRef}
@@ -95,12 +98,13 @@ export function SavedPresetsGrid({
         {reversed.map((p) => {
           const hotkey = boundHotkeyFor(p)
           const tinted = !!p.color
+          const starLabel = p.favorite ? m.regex_preset_unfavorite() : m.regex_preset_favorite()
           return (
             <div
               key={p.id}
               role="button"
               tabIndex={0}
-              className={`rounded cursor-pointer relative group flex items-center gap-2 pl-2 pr-[40px] py-[5px] overflow-hidden ${tinted ? '' : 'bg-black/20 hover:bg-black/30 text-text'}`}
+              className={`rounded cursor-pointer relative group flex items-center gap-1 pl-1 pr-[40px] py-[5px] overflow-hidden ${tinted ? '' : 'bg-black/20 hover:bg-black/30 text-text'}${tinted && needsChipBorder(p.color as string) ? ' border border-white/20' : ''}`}
               style={{
                 minWidth: 80,
                 maxWidth: 225,
@@ -109,12 +113,30 @@ export function SavedPresetsGrid({
               }}
               onClick={() => loadPreset(p)}
               onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault()
                   loadPreset(p)
                 }
               }}
             >
+              <button
+                type="button"
+                title={starLabel}
+                aria-label={starLabel}
+                aria-pressed={!!p.favorite}
+                className="flex shrink-0 items-center justify-center rounded p-[3px] opacity-60 hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-current aria-pressed:opacity-100"
+                style={{
+                  background: 'transparent',
+                  color: tinted ? 'inherit' : p.favorite ? 'var(--accent)' : 'var(--text)',
+                }}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  toggleFavorite(p)
+                }}
+              >
+                <Star size={13} theme={p.favorite ? 'filled' : 'outline'} fill="currentColor" />
+              </button>
               <span className="text-[11px] font-semibold truncate min-w-0" title={p.name}>
                 {p.name?.trim() || `Preset ${p.id.slice(0, 6)}`}
               </span>
@@ -128,21 +150,21 @@ export function SavedPresetsGrid({
                   duplicatePreset(p)
                 }}
                 tabIndex={-1}
-                aria-label="Duplicate preset"
-                title="Duplicate"
+                aria-label={m.regex_preset_duplicate_aria()}
+                title={m.regex_preset_duplicate_title()}
               >
                 <Copy size={10} theme="outline" fill="currentColor" />
               </button>
               {/* Delete - sits at the right edge, revealed on hover. */}
               <button
-                className="absolute top-1/2 -translate-y-1/2 right-[4px] opacity-0 group-hover:opacity-100 transition-opacity hover:text-[#ef5350] bg-black/25 rounded-full border-none cursor-pointer p-[2px] flex items-center justify-center"
+                className="absolute top-1/2 -translate-y-1/2 right-[4px] opacity-0 group-hover:opacity-100 transition-opacity hover:text-danger bg-black/25 rounded-full border-none cursor-pointer p-[2px] flex items-center justify-center"
                 style={{ color: 'inherit' }}
                 onClick={(e) => {
                   e.stopPropagation()
                   deletePreset(p.id)
                 }}
                 tabIndex={-1}
-                aria-label="Delete preset"
+                aria-label={m.regex_preset_delete_aria()}
               >
                 <CloseSmall size={12} theme="outline" fill="currentColor" />
               </button>

@@ -1,11 +1,11 @@
-import type { PairingCodeResponse, ProfileState, ProfileStatus, Slot } from '@scalpel/stream-contract'
+import type { PairingCodeResponse, ProfileStatus, Slot } from '@scalpel/stream-contract'
 
 /** Scalpel Stream preferences, persisted as `AppSettings.stream`. Per-machine
  *  (not profile-backed): the stream identity belongs to the PC, not a filter. */
 export interface StreamSettings {
   enabled: boolean
   profileId: string | null
-  /** Path of Exile account ("Name#1234") whose poe.ninja profile supplies the gear. */
+  /** Path of Exile account ("Name#1234") whose poe.ninja profile names the characters. */
   poeAccount: string
   /** Publish this character instead of following the one poe.ninja marks current. */
   pinnedCharacter: { account: string; name: string } | null
@@ -42,6 +42,9 @@ export interface StreamPublisherStatus {
   error: string | null
   warnings: string[]
   patchedSlots: Slot[]
+  /** How many items the hotkey has captured for the published character, when captures
+   *  are its gear source; null while poe.ninja supplies the gear. */
+  capturedGear: number | null
 }
 
 /** A character the streamer can pin, as listed by the source. */
@@ -56,6 +59,11 @@ export interface StreamCharacterOption {
 export interface StreamOverview {
   settings: StreamSettings
   publisher: StreamPublisherStatus
+  /** The streamer pasted a character-data key, so gear, skills and jewels are read from
+   *  their own account. The key itself never leaves the main process. */
+  characterKeySet: boolean
+  /** Where the streamer gets that key. */
+  characterKeyUrl: string
   /** Server-side profile; null before enabling or when the backend is unreachable. */
   profile: ProfileStatus | null
   profileError: string | null
@@ -63,4 +71,4 @@ export interface StreamOverview {
   obsUrl: string | null
 }
 
-export type { PairingCodeResponse, ProfileState }
+export type { PairingCodeResponse }

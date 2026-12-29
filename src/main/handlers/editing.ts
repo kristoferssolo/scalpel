@@ -10,14 +10,17 @@ import type {
   RemovalPreview,
 } from '@shared/types'
 import { destinationBlocked, planBatchMove, sourceLockFor } from '@shared/filter-move'
-import { evaluateAndSend } from '../evaluation'
-import { planHide, planRemoval } from '../filter/removal-plan'
+import { checkRemovable, namesBase } from '@shared/filter-removal'
+import { applyZoneAreaLevel, evaluateAndSend } from '../evaluation'
+import { planHide, planHideStacks, planRemoval, stackHideRanges } from '../filter/removal-plan'
 import { evaluateBlock, findMatchingBlocks } from '../filter/matcher'
 import { describeIntent } from '../filter/intent-describe'
 import { getIntents, record } from '../filter/intent-recorder'
+import { handleFilterEdit } from '../filter/sync-lock'
 import {
   moveBaseTypeBetweenTiers,
   addBaseTypeToTier,
+  applyHideEdits,
   removeBaseTypeFromTiers,
   updateQualityThresholds,
   updateStackThresholds,
@@ -146,7 +149,7 @@ function checkTierMove(
 // ---- IPC handlers ----------------------------------------------------------
 
 export function register(store: Store<AppSettings>): void {
-  ipcMain.handle('save-block-edit', (_event, blockIndex: number, updatedBlock: FilterBlock, itemJson?: string) => {
+  handleFilterEdit('save-block-edit', (_event, blockIndex: number, updatedBlock: FilterBlock, itemJson?: string) => {
     const currentFilter = getCurrentFilter()
     if (!currentFilter) return { ok: false, error: 'No filter loaded' }
     try {
@@ -225,7 +228,7 @@ export function register(store: Store<AppSettings>): void {
     }
   })
 
-  ipcMain.handle(
+  handleFilterEdit(
     'move-item-tier',
     (_event, baseType: string, fromBlockIndex: number, toBlockIndex: number, itemJson: string) => {
       const currentFilter = getCurrentFilter()
@@ -246,11 +249,23 @@ export function register(store: Store<AppSettings>): void {
         const fromBlock = currentFilter.blocks[fromBlockIndex]
         const toBlock = currentFilter.blocks[toBlockIndex]
         if (toBlock.tierTag && fromBlock.tierTag) {
+          const target = { typePath: toBlock.tierTag.typePath, tier: toBlock.tierTag.tier }
+          const timestamp = Date.now()
+          // When the source cannot give the base up, the edit is only an addition.
+          // A catch-all never named it, so replaying a move would look for it in
+          // whichever unrelated tier does. A tier that names nothing else keeps it
+          // here, so replaying a move would delete a tier this edit left alone.
+          const leavesSource = checkRemovable(fromBlock, baseType).removable
           record({
-            type: 'move-basetype',
-            target: { typePath: toBlock.tierTag.typePath, tier: toBlock.tierTag.tier },
-            payload: { value: baseType, fromTier: fromBlock.tierTag.tier },
-            timestamp: Date.now(),
+            type: leavesSource ? 'move-basetype' : 'add-basetype',
+            target,
+            payload: {
+              value: baseType,
+              fromTier: fromBlock.tierTag.tier,
+              fromTypePath: fromBlock.tierTag.typePath,
+              ...(namesBase(toBlock, baseType) && { alreadyNamed: true as const }),
+            },
+            timestamp,
           })
         }
         moveBaseTypeBetweenTiers(currentFilter, baseType, fromBlockIndex, toBlockIndex)
@@ -302,6 +317,7 @@ export function register(store: Store<AppSettings>): void {
         hideDestination: plan.destination?.tierTag?.tier ?? null,
         alreadyHidden: plan.alreadyHidden,
         flipTier: plan.flip?.tierTag?.tier ?? (plan.flip ? `block #${plan.flip.blockIndex + 1}` : null),
+        stackRanges: stackHideRanges(currentFilter, applyZoneAreaLevel(item), item.baseType),
       }
     } catch {
       return empty
@@ -316,13 +332,61 @@ export function register(store: Store<AppSettings>): void {
    * nothing else is touched. Otherwise the base is stripped from every tier that
    * names it and added to the nearest Hide tier; the strip is required, because
    * appending alone would not work while an earlier tier still names the base.
+   *
+   * With `maxStack`, hides every stack up to that size instead (`Infinity` for all).
    */
-  ipcMain.handle('hide-item', (_event, baseType: string, itemJson: string) => {
+  handleFilterEdit('hide-item', (_event, baseType: string, itemJson: string, maxStack?: number) => {
     const currentFilter = getCurrentFilter()
     if (!currentFilter) return { ok: false, error: 'No filter loaded' }
     if (!itemJson) return { ok: false, error: 'No item supplied' }
     try {
       const item: PoeItem = JSON.parse(itemJson)
+
+      if (maxStack !== undefined) {
+        const plan = planHideStacks(currentFilter, applyZoneAreaLevel(item), baseType, maxStack)
+        if (!plan) return { ok: false, error: `Cannot hide those stacks of "${baseType}"` }
+        const { flips, strips, adds } = plan
+        if (flips.length + strips.length + adds.length === 0) {
+          return { ok: false, error: `"${baseType}" is already hidden` }
+        }
+
+        const sizes = maxStack === Infinity ? 'all stacks' : `stacks up to ${maxStack}`
+        captureSnapshot(currentFilter.path, 'basetype-remove', `Hid ${sizes} of "${baseType}"`, baseType)
+
+        const now = Date.now()
+        for (const { tierTag } of flips) {
+          if (!tierTag) continue
+          const target = { typePath: tierTag.typePath, tier: tierTag.tier }
+          record({ type: 'set-visibility', target, payload: { visibility: 'Hide' }, timestamp: now })
+        }
+        for (const { tierTag } of strips) {
+          if (!tierTag) continue
+          const target = { typePath: tierTag.typePath, tier: tierTag.tier }
+          record({ type: 'remove-basetype', target, payload: { value: baseType }, timestamp: now })
+        }
+        for (const { tierTag, blockIndex } of adds) {
+          if (!tierTag) continue
+          const target = { typePath: tierTag.typePath, tier: tierTag.tier }
+          const payload = {
+            value: baseType,
+            ...(namesBase(currentFilter.blocks[blockIndex], baseType) && { alreadyNamed: true as const }),
+          }
+          record({ type: 'add-basetype', target, payload, timestamp: now })
+        }
+
+        applyHideEdits(currentFilter, baseType, {
+          flips: flips.map((t) => t.blockIndex),
+          strips: strips.map((t) => t.blockIndex),
+          adds: adds.map((t) => t.blockIndex),
+        })
+
+        const path = getProfileBackedSetting(store, 'filterPath')
+        if (path) loadFilter(path)
+        if (getCurrentFilter()) evaluateAndSend(item)
+        if (store.get('reloadOnSave') !== false) reloadFilterInGame()
+        return { ok: true }
+      }
+
       const active = findMatchingBlocks(currentFilter, item).find((m) => m.isFirstMatch)
       const typePath = active?.block.tierTag?.typePath
       if (!typePath) return { ok: false, error: 'Active tier has no type path' }
@@ -381,8 +445,11 @@ export function register(store: Store<AppSettings>): void {
         record({
           type: 'add-basetype',
           target: { typePath: destination.tierTag.typePath, tier: destination.tierTag.tier },
-          payload: { value: baseType },
-          timestamp: now + 1,
+          payload: {
+            value: baseType,
+            ...(namesBase(currentFilter.blocks[destination.blockIndex], baseType) && { alreadyNamed: true as const }),
+          },
+          timestamp: now,
         })
       }
 
@@ -406,7 +473,7 @@ export function register(store: Store<AppSettings>): void {
     }
   })
 
-  ipcMain.handle('remove-item-from-tier', (_event, baseType: string, _blockIndex: number, itemJson: string) => {
+  handleFilterEdit('remove-item-from-tier', (_event, baseType: string, _blockIndex: number, itemJson: string) => {
     const currentFilter = getCurrentFilter()
     if (!currentFilter) return { ok: false, error: 'No filter loaded' }
     if (!itemJson) return { ok: false, error: 'No item supplied' }
@@ -463,7 +530,7 @@ export function register(store: Store<AppSettings>): void {
     }
   })
 
-  ipcMain.handle(
+  handleFilterEdit(
     'batch-move-item-tier',
     (_event, baseTypes: string[], fromBlockIndex: number, toBlockIndex: number, itemJson: string) => {
       const currentFilter = getCurrentFilter()
@@ -493,7 +560,12 @@ export function register(store: Store<AppSettings>): void {
             record({
               type: 'move-basetype',
               target: { typePath: toBlock.tierTag.typePath, tier: toBlock.tierTag.tier },
-              payload: { value: bt, fromTier: fromBlock.tierTag.tier },
+              payload: {
+                value: bt,
+                fromTier: fromBlock.tierTag.tier,
+                fromTypePath: fromBlock.tierTag.typePath,
+                ...(namesBase(toBlock, bt) && { alreadyNamed: true as const }),
+              },
               timestamp: Date.now(),
             })
           }
@@ -521,7 +593,7 @@ export function register(store: Store<AppSettings>): void {
     },
   )
 
-  ipcMain.handle('update-stack-thresholds', (_event, oldBoundary: number, newBoundary: number, itemJson: string) => {
+  handleFilterEdit('update-stack-thresholds', (_event, oldBoundary: number, newBoundary: number, itemJson: string) => {
     const currentFilter = getCurrentFilter()
     if (!currentFilter) return { ok: false, error: 'No filter loaded' }
     try {
@@ -569,51 +641,54 @@ export function register(store: Store<AppSettings>): void {
     }
   })
 
-  ipcMain.handle('update-quality-thresholds', (_event, oldBoundary: number, newBoundary: number, itemJson: string) => {
-    const currentFilter = getCurrentFilter()
-    if (!currentFilter) return { ok: false, error: 'No filter loaded' }
-    try {
-      const item: PoeItem | undefined = itemJson ? JSON.parse(itemJson) : undefined
-      captureSnapshot(
-        currentFilter.path,
-        'stack-threshold',
-        `Changed quality boundary ${oldBoundary} \u2192 ${newBoundary}`,
-        item?.baseType,
-      )
-      // Record threshold intent
-      for (const block of currentFilter.blocks) {
-        if (!block.tierTag) continue
-        const hasThreshold = block.conditions.some(
-          (c) => c.type === 'Quality' && parseInt(c.values[0], 10) === oldBoundary,
+  handleFilterEdit(
+    'update-quality-thresholds',
+    (_event, oldBoundary: number, newBoundary: number, itemJson: string) => {
+      const currentFilter = getCurrentFilter()
+      if (!currentFilter) return { ok: false, error: 'No filter loaded' }
+      try {
+        const item: PoeItem | undefined = itemJson ? JSON.parse(itemJson) : undefined
+        captureSnapshot(
+          currentFilter.path,
+          'stack-threshold',
+          `Changed quality boundary ${oldBoundary} \u2192 ${newBoundary}`,
+          item?.baseType,
         )
-        if (hasThreshold) {
-          record({
-            type: 'set-threshold',
-            target: { typePath: block.tierTag.typePath, tier: block.tierTag.tier },
-            payload: {
-              condition: 'Quality',
-              operator: block.conditions.find((c) => c.type === 'Quality')?.operator ?? '>=',
-              value: newBoundary,
-            },
-            timestamp: Date.now(),
-          })
+        // Record threshold intent
+        for (const block of currentFilter.blocks) {
+          if (!block.tierTag) continue
+          const hasThreshold = block.conditions.some(
+            (c) => c.type === 'Quality' && parseInt(c.values[0], 10) === oldBoundary,
+          )
+          if (hasThreshold) {
+            record({
+              type: 'set-threshold',
+              target: { typePath: block.tierTag.typePath, tier: block.tierTag.tier },
+              payload: {
+                condition: 'Quality',
+                operator: block.conditions.find((c) => c.type === 'Quality')?.operator ?? '>=',
+                value: newBoundary,
+              },
+              timestamp: Date.now(),
+            })
+          }
         }
+        updateQualityThresholds(currentFilter, oldBoundary, newBoundary)
+        const path = getProfileBackedSetting(store, 'filterPath')
+        if (path) loadFilter(path)
+        const freshFilter = getCurrentFilter()
+        if (freshFilter && item) {
+          evaluateAndSend(item)
+        }
+        if (store.get('reloadOnSave') !== false) reloadFilterInGame()
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, error: String(err) }
       }
-      updateQualityThresholds(currentFilter, oldBoundary, newBoundary)
-      const path = getProfileBackedSetting(store, 'filterPath')
-      if (path) loadFilter(path)
-      const freshFilter = getCurrentFilter()
-      if (freshFilter && item) {
-        evaluateAndSend(item)
-      }
-      if (store.get('reloadOnSave') !== false) reloadFilterInGame()
-      return { ok: true }
-    } catch (err) {
-      return { ok: false, error: String(err) }
-    }
-  })
+    },
+  )
 
-  ipcMain.handle('update-strand-thresholds', (_event, oldBoundary: number, newBoundary: number, itemJson: string) => {
+  handleFilterEdit('update-strand-thresholds', (_event, oldBoundary: number, newBoundary: number, itemJson: string) => {
     const currentFilter = getCurrentFilter()
     if (!currentFilter) return { ok: false, error: 'No filter loaded' }
     try {

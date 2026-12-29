@@ -1,4 +1,5 @@
 import { Down, Right } from '@icon-park/react'
+import { m } from '@shared/paraglide/messages.js'
 import { InfoChip } from '../../shared/InfoChip'
 import { formatModText, RegexCheckbox, ROW_LABEL_CLASS } from './mapmods-helpers'
 import { ScrubInput } from '../../components/primitives/ScrubInput'
@@ -7,8 +8,11 @@ import { zebraRowBg } from '../../shared/utils'
 export interface ModListMod {
   id: string | number
   text: string
-  /** Secondary line for map reward percentages. */
-  detail?: string
+  /** Secondary line for map reward percentages or localized subtitle. */
+  detail?: React.ReactNode
+  detailTitle?: string
+  /** Optional control between the roll editor and the badges. */
+  indicator?: React.ReactNode
   /** Short labels rendered on the right, in order (e.g. "NM" for nightmare, "P"/"S"
    *  for a map mod's affix). `title` is the hover text spelling out the label. */
   badges?: ModListBadge[]
@@ -78,7 +82,6 @@ export function ModList({
               tabIndex={0}
               aria-expanded={!isCollapsed}
               className="flex items-center gap-2 px-3 py-[8px] sticky-group-header cursor-pointer select-none sticky top-0 z-[1]"
-              style={{ height: 39, boxSizing: 'border-box' }}
               onClick={() => toggleCollapse(key)}
               onKeyDown={(event) => {
                 if (event.key === ' ' || event.key === 'Enter') {
@@ -88,7 +91,10 @@ export function ModList({
               }}
             >
               <div className="w-2 h-2 rounded-full shrink-0" style={{ background: color }} />
-              <span className="text-[11px] uppercase tracking-wider font-bold flex-1" style={{ color }}>
+              <span
+                className="text-[11px] uppercase tracking-wider font-bold flex-1 min-w-0 break-words"
+                style={{ color }}
+              >
                 {label}
               </span>
               {selectedInGroup > 0 && (
@@ -103,36 +109,51 @@ export function ModList({
               )}
             </div>
             {!isCollapsed &&
-              mods.map((m, mi) => {
-                const isSelected = selected.has(m.id)
-                const valueHint = rangeHint?.(m.id)
+              mods.map((mod, mi) => {
+                const isSelected = selected.has(mod.id)
+                const valueHint = rangeHint?.(mod.id)
                 return (
                   <div
-                    key={m.id}
-                    onClick={() => toggle(m.id)}
+                    key={mod.id}
+                    data-reading-row
+                    onClick={() => toggle(mod.id)}
                     role={onValueChange ? undefined : 'checkbox'}
                     aria-checked={onValueChange ? undefined : isSelected}
                     tabIndex={onValueChange ? undefined : 0}
                     onKeyDown={(event) => {
                       if (!onValueChange && (event.key === ' ' || event.key === 'Enter')) {
                         event.preventDefault()
-                        toggle(m.id)
+                        toggle(mod.id)
                       }
                     }}
-                    className="flex items-center gap-2 px-3 py-[4px] cursor-pointer select-none transition-colors"
+                    className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 px-3 py-[4px] cursor-pointer select-none transition-colors"
                     style={{
                       background: isSelected ? selectedTint : zebraRowBg(mi),
                     }}
                   >
-                    <RegexCheckbox checked={isSelected} color={tabColor} />
-                    <span className={`${ROW_LABEL_CLASS} flex-1`}>
-                      {formatModText(m.text)}
-                      {m.detail && (
+                    {onValueChange ? (
+                      // Let activation bubble to the row, just like a click on its label.
+                      // Keep the editor and risk control outside the checkbox.
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isSelected}
+                        aria-label={formatModText(mod.text)}
+                        className="shrink-0 bg-transparent p-0"
+                      >
+                        <RegexCheckbox checked={isSelected} color={tabColor} />
+                      </button>
+                    ) : (
+                      <RegexCheckbox checked={isSelected} color={tabColor} />
+                    )}
+                    <span className={`${ROW_LABEL_CLASS} min-w-0 grow basis-[min(12em,70%)] break-words`}>
+                      {formatModText(mod.text)}
+                      {mod.detail && (
                         <span
                           className="block text-[12px] leading-snug text-text-dim tabular-nums"
-                          title="Base map bonuses"
+                          title={mod.detailTitle ?? m.regex_maps_base_bonuses_title()}
                         >
-                          {m.detail}
+                          {mod.detail}
                         </span>
                       )}
                     </span>
@@ -145,18 +166,20 @@ export function ModList({
                         onMouseDown={(e) => e.stopPropagation()}
                       >
                         <ScrubInput
-                          value={values?.[m.id] ?? null}
+                          label={formatModText(mod.text)}
+                          value={values?.[mod.id] ?? null}
                           placeholder={valueHint}
-                          onChange={(v) => onValueChange(m.id, v)}
+                          onChange={(v) => onValueChange(mod.id, v)}
                         />
                       </span>
                     )}
-                    {m.badges?.map((b) => (
+                    {mod.indicator}
+                    {mod.badges?.map((b) => (
                       // Same dark pill as InfoChip; the fixed min width keeps one-letter
                       // badges (P/S) stacked in a straight column down the list.
                       <span
                         key={b.label}
-                        className="inline-flex items-center justify-center h-4 min-w-[16px] px-[3px] rounded-[4px] bg-black/30 text-[10px] font-bold leading-none shrink-0"
+                        className="inline-flex items-center justify-center min-h-4 min-w-[16px] px-[3px] rounded-[4px] bg-black/30 text-[10px] font-bold leading-none shrink-0"
                         style={{ color: b.color }}
                         title={b.title}
                       >

@@ -9,33 +9,30 @@ import type { ExternalLinkTarget } from '@shared/external-link'
 import { externalLinkUrl, ninjaLinkUrl } from '@shared/external-link'
 import { getGameFeatures } from '@shared/game-features'
 import { PoeVersionProvider } from '../shared/poe-version-context'
+import { useCurrentLocale } from '../shared/locale'
 import { CurrencyLabelsProvider } from '../shared/currency-labels-context'
 import { useReportInputFocus } from '../shared/use-report-input-focus'
 import { useCurrentZone } from '../shared/use-current-zone'
 import { FilterPanel } from '../features/filter/FilterPanel'
-import { PlatformBanners } from '../shared/platform-banners'
 import { SettingsPanel } from '../features/settings/SettingsPanel'
 import { SocketRecolor } from '../features/socket-recolor'
 import { DustExplorer } from '../features/dust-explorer'
 import { DivCardExplorer } from '../features/div-card-explorer'
 import { RegexTool } from '../features/regex'
+import { LiveHitsPanel, useLiveHitsState } from '../features/live-hits/LiveHitsPanel'
 import { ExtraFeaturesPanel } from '../components/extra-features/ExtraFeaturesPanel'
 import { PriceCheck } from '../features/price-check'
 import { PriceCheckSkeleton } from '../features/price-check/PriceCheckSkeleton'
 import { SnapGhosts } from './SnapGhosts'
-import { shouldReserveNativeSister } from './native-layout'
-import { overlayMountXs, windowLocalMountXs } from './mount-positions'
-import {
-  REGULAR_WINDOW_PANEL_MARGIN,
-  REGULAR_WINDOW_PANEL_TOP,
-  REGULAR_WINDOW_PANEL_WIDTH,
-  REGULAR_WINDOW_SISTER_GAP,
-  REGULAR_WINDOW_SISTER_WIDTH,
-} from '@shared/contracts/platform-settings'
+import { PanelResize } from './PanelResize'
+import { usePanelZoom } from './usePanelZoom'
+import { useReadingAnchor } from './useReadingAnchor'
+import { panelLayout, PANEL_TOP, SISTER_WIDTH, type GameBounds, type PanelSize } from './size'
 import { TitleBar } from './TitleBar'
 import { ErrorBanner } from '../components/ErrorBanner'
 import { UpdateBanner } from './UpdateBanner'
 import { FilterInfoBanner } from './FilterInfoBanner'
+import { useFilterSync } from './useFilterSync'
 import { AuditView } from './AuditView'
 import { Notice } from './Notice'
 import { SisterOverlay } from './SisterOverlay'
@@ -58,7 +55,8 @@ import { createTryHotkey } from '../components/primitives/hotkey-collisions'
 import { PluginErrorBanner } from '../plugins/PluginErrorBanner'
 import { usePluginAutoUpdate } from '../plugins/use-plugin-auto-update'
 import type { BrokenPlugin } from '../plugins/PluginErrorBanner'
-import type { View } from './view'
+import { restorableView, type View } from './view'
+import { usePanelView } from './usePanelView'
 
 /** Shape published to globalThis.__scalpel so the plugin SDK can read live
  *  icon maps without importing renderer-internal modules directly. */
@@ -67,14 +65,8 @@ interface ScalpelGlobal {
   divCardArtMap: Map<string, string>
 }
 
-const PANEL_WIDTH = REGULAR_WINDOW_PANEL_WIDTH
-const PANEL_TOP = REGULAR_WINDOW_PANEL_TOP
-const SISTER_WIDTH = REGULAR_WINDOW_SISTER_WIDTH
-const SISTER_GAP = REGULAR_WINDOW_SISTER_GAP
-const SISTER_NAV_OFFSET = 51
-
 export default function App(): JSX.Element {
-  const [view, setView] = useState<View>('idle')
+  const { view, setView, openView, closeView, closing } = usePanelView()
   // External requests to focus a specific settings tab (e.g. cheat-sheets
   // overlay's "Open Sheet Settings" button). Counter bumps each time so
   // SettingsPanel can detect re-requests for the same tab. Cleared whenever
@@ -84,20 +76,16 @@ export default function App(): JSX.Element {
   useEffect(() => {
     if (view !== 'setup') setSettingsTabRequest(null)
   }, [view])
-  const [closing, setClosing] = useState(false)
   const showCountRef = useRef(0)
   const wasHiddenRef = useRef(true)
   const showAnimDone = useRef(false)
   const [overlayData, setOverlayData] = useState<OverlayData | null>(null)
   const [searchId, setSearchId] = useState(0)
   const [settings, setSettings] = useState<RuntimeSettings | null>(null)
-  const [gameBounds, setGameBounds] = useState<{ gameWidth: number; gameHeight: number; sidebarWidth: number } | null>(
-    null,
-  )
-  const [windowLocal, setWindowLocal] = useState(false)
-  const windowLocalRef = useRef(false)
+  const [gameBounds, setGameBounds] = useState<GameBounds | null>(null)
+  const [resizePreview, setResizePreview] = useState<PanelSize | null>(null)
   const [cursorSide, setCursorSide] = useState<'left' | 'right'>('right')
-  const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [savedOffset, setDragOffset] = useState({ x: 0, y: 0 })
   const dragOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
   const dragging = useRef<{ startX: number; startY: number; origOffsetX: number; origOffsetY: number } | null>(null)
   // Set while a titlebar drag is in flight; called to tear it down if the overlay
@@ -105,8 +93,14 @@ export default function App(): JSX.Element {
   // ghost stays painted at the mount point after the panel disappears.
   const cancelDragRef = useRef<(() => void) | null>(null)
   const wrapperRef = useRef<HTMLDivElement>(null)
-  const sisterRef = useRef<HTMLDivElement>(null)
-  const tierSisterRef = useRef<HTMLDivElement>(null)
+  // Price and tier siblings are mutually exclusive and can render nothing.
+  // Only reserve width when an actual companion panel is mounted.
+  const sisterRef = useRef<HTMLDivElement | null>(null)
+  const [hasSister, setHasSister] = useState(false)
+  const attachSister = useCallback((node: HTMLDivElement | null) => {
+    sisterRef.current = node
+    setHasSister(!!node)
+  }, [])
   const [tierSisterOpen, setTierSisterOpen] = useState(false)
 
   // Lifted breakpoint selection -- persists across tier-move refreshes
@@ -114,9 +108,6 @@ export default function App(): JSX.Element {
   const [selectedQualityBpIndex, setSelectedQualityBpIndex] = useState<number | null>(null)
   const [selectedStrandBpIndex, setSelectedStrandBpIndex] = useState<number | null>(null)
   const prevItemKey = useRef<string>('')
-  const priceCheckPending = useRef(false)
-  const auditPending = useRef(false)
-  const filterHotkeyPending = useRef(false)
   // Set when a click inside the tier sister fires lookup-base-type. Consumed by
   // the next overlay-data arrival so that drill-down synth items don't invalidate
   // the tier sister freeze (real hotkey arrivals will, since they leave it false).
@@ -127,7 +118,11 @@ export default function App(): JSX.Element {
   // PoE version detection. `features` is the single source of truth for UI
   // divergence between PoE1 and PoE2 -- prefer it over branching on poeVersion.
   const [poeVersion, setPoeVersion] = useState<1 | 2 | null>(null)
+  const locale = useCurrentLocale()
   const features = getGameFeatures(poeVersion)
+  const liveHits = useLiveHitsState()
+  // Without the link nothing comes in either.
+  const liveNotify = (settings?.tradeLinkEnabled ?? true) && (settings?.liveNotifyEnabled ?? true)
 
   // Swap the per-version icon CDN sheet into the shared iconMap whenever the
   // version changes. In practice this fires once per process (we relaunch on
@@ -185,6 +180,7 @@ export default function App(): JSX.Element {
     }>
     league: string
     chaosPerDivine?: number
+    poe2ChaosPerDivine?: number
     divineGraph?: (number | null)[]
     unidCandidates?: Array<{ name: string; chaosValue: number }>
     sessionId: number
@@ -214,20 +210,16 @@ export default function App(): JSX.Element {
     },
   })
 
-  const updateSetting = <K extends keyof AppSettings>(key: K, value: AppSettings[K]): void => {
+  const updateSetting = useCallback(<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void => {
     window.api.setSetting(key, value)
     setSettings((prev) => (prev ? { ...prev, [key]: value } : prev))
-  }
+  }, [])
   const regexTryHotkey = createTryHotkey(() => settings as RuntimeSettings, poeVersion ?? 1, showSettingsError)
 
   // Elevation warning
   const [needsElevation, setNeedsElevation] = useState(false)
 
-  // Online filter update tracking
-  const [updatedOnlineFilters, setUpdatedOnlineFilters] = useState<Set<string>>(new Set())
-  const [checkingUpdate, setCheckingUpdate] = useState(false)
-  const [updatingFilter, setUpdatingFilter] = useState(false)
-  const [mergeMessage, setMergeMessage] = useState<string | null>(null)
+  const filterSync = useFilterSync(settings?.activeProfile?.filterPath)
 
   const currentZone = useCurrentZone()
 
@@ -275,8 +267,6 @@ export default function App(): JSX.Element {
     // Pull initial overlay state that may have been set before renderer loaded
     window.api.getOverlayState().then((state) => {
       if (state.poeVersion) setPoeVersion(state.poeVersion)
-      setWindowLocal(state.windowLocal === true)
-      windowLocalRef.current = state.windowLocal === true
       if (state.gameBounds) setGameBounds(state.gameBounds)
     })
     // Pull cached updater state so a late-mount overlay sees anything that already fired.
@@ -309,9 +299,8 @@ export default function App(): JSX.Element {
           if (savedState.overlayData) setOverlayData(savedState.overlayData as OverlayData)
           if (savedState.priceCheckData) setPriceCheckData(savedState.priceCheckData as typeof priceCheckData)
           // Restore the view
-          if (savedState.view && savedState.view !== 'idle') {
-            setView(savedState.view as View)
-          }
+          const restored = restorableView(savedState.view)
+          if (restored) setView(restored)
         }
       }),
       window.api.onCursorSide((side) => {
@@ -321,7 +310,7 @@ export default function App(): JSX.Element {
         if (dragOffsetRef.current.x !== 0 || dragOffsetRef.current.y !== 0) return
         setCursorSide(side)
       }),
-      window.api.onOverlayData((data) => {
+      window.api.onOverlayData((data, requested) => {
         // Tier-sister freeze: a drill-down click set the flag, so leave the freeze
         // alone (the synth item often has empty baseTypes). Anything else (real
         // hotkey, search combobox, etc.) is a genuine new arrival -- drop the
@@ -345,84 +334,56 @@ export default function App(): JSX.Element {
           prevItemKey.current = itemKey
         }
 
-        if (auditPending.current) {
-          auditPending.current = false
-          setView('audit')
-        } else if (priceCheckPending.current) {
-          priceCheckPending.current = false
-        } else if (filterHotkeyPending.current) {
-          // User pressed the filter hotkey: always jump to item view, even if the same
-          // item was already loaded on another tab (e.g. pricecheck).
-          filterHotkeyPending.current = false
-          setView('item')
-        } else if (isNewItem) {
-          // New item from hotkey: always go to item view
-          setView('item')
-        } else {
-          // Same item re-shown (e.g. after zone transition, or re-picking the same row
-          // from the search combobox): re-show if hidden, and also leave the notice views
-          // ('no-item', 'no-filter') since the user explicitly surfaced an item.
-          setView((prev) => (prev === 'idle' || prev === 'no-item' || prev === 'no-filter' ? 'item' : prev))
-        }
+        // A refresh (an edit, a filter reload) asks for no view: it must not change
+        // tabs, or open a panel the user closed. The one exception is the no-filter
+        // notice, which is out of date once an item has been evaluated.
+        if (requested) openView(requested)
+        else setView((prev) => (prev === 'no-filter' ? 'item' : prev))
       }),
       window.api.onPriceCheck((data) => {
         setPriceCheckData({ ...data, _key: Date.now() } as typeof data & { _key: number })
       }),
-      window.api.onFilterHotkeyOpen(() => {
-        filterHotkeyPending.current = true
-      }),
       window.api.onPriceCheckOpen(() => {
-        priceCheckPending.current = true
         // Keep the previous priceCheckData mounted until the new data arrives -- nulling
         // here unmounts the sister mid-drill-down, which re-plays its slide animation and
         // loses its internal entry state. Showing one frame of stale data is cheaper than
         // losing the "stay open across clicks" behavior users expect.
-        setView('pricecheck')
+        openView('pricecheck')
       }),
-      window.api.onNoFilterLoaded(() => setView('no-filter')),
-      window.api.onNoItemInClipboard(() => setView('no-item')),
+      window.api.onNoFilterLoaded(() => openView('no-filter')),
+      window.api.onNoItemInClipboard(() => openView('no-item')),
       window.api.onOverlayHide(() => {
+        window.api.reportOverlayHide('received')
         cancelDragRef.current?.()
-        setClosing(true)
-        setTimeout(() => {
-          setClosing(false)
-          setView('idle')
-        }, 150)
+        closeView(() => {
+          // The second frame only starts once the one without the panel is out, so a
+          // late report means painting is stuck even though this code is running.
+          // A covered window gets no frames at all, which is not a stall.
+          if (document.hidden) window.api.reportOverlayHide('painted')
+          else requestAnimationFrame(() => requestAnimationFrame(() => window.api.reportOverlayHide('painted')))
+        })
       }),
-      window.api.onOpenSettings(() => setView('setup')),
+      window.api.onOpenSettings(() => openView('setup')),
       window.api.onOpenView((v, tab) => {
-        if (v === 'audit') {
-          auditPending.current = true
-        } else {
-          const valid = ['setup', 'dust', 'divcards', 'regex'] as const
-          if (!valid.includes(v as (typeof valid)[number])) return
-          // Don't reopen tabs that the active game has disabled (e.g. regex on PoE2).
-          const active = getGameFeatures(settings?.poeVersion ?? 1)
-          if (v === 'dust' && !active.dustExplorer) return
-          if (v === 'divcards' && !active.divCards) return
-          if (v === 'regex' && !active.regexTool) return
-          setView(v as View)
-          // Optional second arg: the settings sub-tab to focus. Bump a
-          // counter alongside so re-opens to the same tab still re-trigger
-          // the switch in SettingsPanel.
-          if (v === 'setup' && tab) setSettingsTabRequest((prev) => ({ tab, n: (prev?.n ?? 0) + 1 }))
-        }
+        const valid = ['setup', 'dust', 'divcards', 'regex', 'livehits'] as const
+        if (!valid.includes(v as (typeof valid)[number])) return
+        // Don't reopen tabs that the active game has disabled (e.g. regex on PoE2).
+        const active = getGameFeatures(settings?.poeVersion ?? 1)
+        if (v === 'dust' && !active.dustExplorer) return
+        if (v === 'divcards' && !active.divCards) return
+        if (v === 'regex' && !active.regexTool) return
+        openView(v as View)
+        // Optional second arg: the settings sub-tab to focus. Bump a
+        // counter alongside so re-opens to the same tab still re-trigger
+        // the switch in SettingsPanel.
+        if (v === 'setup' && tab) setSettingsTabRequest((prev) => ({ tab, n: (prev?.n ?? 0) + 1 }))
       }),
-      window.api.onGameBounds((bounds) => {
-        if (!windowLocalRef.current) setGameBounds(bounds)
-      }),
+      window.api.onGameBounds((bounds) => setGameBounds(bounds)),
       window.api.onSkipAnimation(() => {
         if (panelRef.current) panelRef.current.style.animation = 'none'
       }),
       window.api.onSettingUpdated((key, value) => {
         setSettings((prev) => (prev ? { ...prev, [key]: value } : prev))
-      }),
-      window.api.onOnlineFilterChanged((changed) => {
-        setUpdatedOnlineFilters((prev) => {
-          const next = new Set(prev)
-          for (const c of changed) next.add(c.name)
-          return next
-        })
       }),
     ]
 
@@ -460,31 +421,28 @@ export default function App(): JSX.Element {
 
   const close = (): void => {
     cancelDragRef.current?.()
-    setClosing(true)
-    setTimeout(() => {
-      setClosing(false)
-      setView('idle')
-    }, 150)
+    closeView()
     window.api.closeOverlay()
   }
 
-  // Mount positions for both sides. A right-docked panel keeps room for the
-  // sister to its left so neither is clipped by the game-sized layer surface.
-  // A regular window has no game to dock against and fills its viewport, so all
-  // geometry below becomes CSS-relative and scale is forced to 1.
-  const overlayScale = windowLocal ? 1 : (settings?.overlayScale ?? 1)
-  const sisterScaleOffset = (overlayScale - 1) * (PANEL_WIDTH + SISTER_WIDTH)
-  const effectiveCursorSide = windowLocal ? 'left' : cursorSide
-  const { leftMountX, rightMountX } = windowLocal
-    ? windowLocalMountXs(REGULAR_WINDOW_PANEL_MARGIN)
-    : overlayMountXs(gameBounds, PANEL_WIDTH, SISTER_WIDTH + SISTER_GAP + sisterScaleOffset)
-  const basePanelLeft = windowLocal
-    ? REGULAR_WINDOW_PANEL_MARGIN
-    : gameBounds
-      ? effectiveCursorSide === 'left'
-        ? leftMountX
-        : rightMountX
-      : undefined
+  const bounds = gameBounds ?? { gameWidth: window.innerWidth, gameHeight: window.innerHeight, sidebarWidth: 0 }
+  const layout = panelLayout(
+    bounds,
+    cursorSide,
+    resizePreview ?? settings?.overlaySize ?? {},
+    settings?.overlayScale ?? 1,
+    settings?.fontScale ?? 1,
+    savedOffset,
+    hasSister,
+  )
+  const { leftMountX, rightMountX, basePanelLeft, offset: dragOffset, zoom: frameScale, sisterLeft } = layout
+  // Keep saved dimensions in the original frame units, including automatic
+  // sizing on high-resolution displays. Zoom only changes the content area.
+  // It comes with the resizable overlay, so a saved zoom waits while that's off.
+  const zoomEnabled = settings?.overlayResizable ?? false
+  const zoom = (zoomEnabled ? settings?.overlayZoom : null) ?? frameScale
+  const contentWidth = layout.visualWidth / zoom
+  const contentMaxHeight = (layout.maxHeight * frameScale) / zoom
 
   const skipAnimRef = useRef(false)
   const isMounted = dragOffset.x === 0 && dragOffset.y === 0
@@ -495,21 +453,22 @@ export default function App(): JSX.Element {
   snapTargetRef.current = snapTarget
   const isHidden = view === 'idle' && !closing && !justUpdated
 
-  // The sister reserves its own right-hand column so a user resize never pushes
-  // either pane under the window border. Long tabs scroll inside the viewport.
-  const nativeSisterVisible = shouldReserveNativeSister({
-    windowLocal,
-    isHidden,
-    view,
-    tierSisterOpen,
-    overlayData,
-    priceCheckData,
-    poeVersion,
-  })
-  const nativePanelWidth = nativeSisterVisible
-    ? `calc(100vw - ${REGULAR_WINDOW_PANEL_MARGIN * 2 + SISTER_WIDTH + SISTER_GAP}px)`
-    : `calc(100vw - ${REGULAR_WINDOW_PANEL_MARGIN * 2}px)`
-  const nativePanelHeight = `calc(100vh - ${REGULAR_WINDOW_PANEL_MARGIN * 2}px)`
+  const rememberRow = useReadingAnchor(contentRef, zoom, resizePreview, settings?.overlaySize)
+  const changeZoom = useCallback(
+    (value: number | null, event: WheelEvent | KeyboardEvent) => {
+      rememberRow(event)
+      updateSetting('overlayZoom', value)
+    },
+    [rememberRow, updateSetting],
+  )
+  const showZoom = usePanelZoom(
+    wrapperRef,
+    zoomEnabled && !isHidden && !closing,
+    settings?.overlayZoom,
+    frameScale,
+    layout.maxHeight * frameScale,
+    changeZoom,
+  )
 
   // Increment showCount only on hidden -> visible transition
   if (wasHiddenRef.current && !isHidden) {
@@ -529,9 +488,6 @@ export default function App(): JSX.Element {
   // - getBoundingClientRect during animation returns the mid-animation position
   // - One-shot after state change would capture the animation start, not end
   useEffect(() => {
-    // A regular window is a normal BrowserWindow: Electron owns hit-testing and
-    // the renderer fills the viewport, so there are no click-through rects.
-    if (windowLocal) return
     if (isHidden) {
       window.api.reportPanelRect([])
       // Dock ghost is a sibling of the panel, so it survives panel hide. Clear it
@@ -550,15 +506,6 @@ export default function App(): JSX.Element {
       if (sister && sister.width > 0 && sister.height > 0) {
         rects.push({ left: sister.left, top: sister.top, width: sister.width, height: sister.height })
       }
-      const tierSister = tierSisterRef.current?.getBoundingClientRect()
-      if (tierSister && tierSister.width > 0 && tierSister.height > 0) {
-        rects.push({
-          left: tierSister.left,
-          top: tierSister.top,
-          width: tierSister.width,
-          height: tierSister.height,
-        })
-      }
       // Context menus portal to document.body to escape the wrapper's transform,
       // which also removes them from the rects above - collect them so an open
       // menu stays clickable even where it juts past the panel edge.
@@ -571,9 +518,14 @@ export default function App(): JSX.Element {
       window.api.reportPanelRect(rects)
     }
     tick()
+    const observer = new ResizeObserver(tick)
+    if (wrapperRef.current) observer.observe(wrapperRef.current)
     const interval = setInterval(tick, 100)
-    return () => clearInterval(interval)
-  }, [isHidden, windowLocal])
+    return () => {
+      observer.disconnect()
+      clearInterval(interval)
+    }
+  }, [isHidden])
 
   // Suppress slide-in animation when cursorSide changes due to a snap
   useLayoutEffect(() => {
@@ -581,22 +533,19 @@ export default function App(): JSX.Element {
       panelRef.current.style.animation = 'none'
       skipAnimRef.current = false
     }
-  }, [cursorSide, dragOffset])
+  }, [cursorSide, savedOffset])
 
   const handleTitleBarMouseDown = (e: React.MouseEvent): void => {
-    // A centered window has no game sidebar to dock to; dragging would only
-    // push the panel out of its own window.
-    if (windowLocal) return
     if ((e.target as HTMLElement).closest('button')) return
     dragging.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origOffsetX: dragOffsetRef.current.x,
-      origOffsetY: dragOffsetRef.current.y,
+      origOffsetX: dragOffset.x,
+      origOffsetY: dragOffset.y,
     }
     document.body.classList.add('dragging')
     const SNAP_RANGE = 60
-    const scaleStr = settings?.overlayScale && settings.overlayScale !== 1 ? ` scale(${settings.overlayScale})` : ''
+    const scaleStr = frameScale === 1 ? '' : ` scale(${frameScale})`
     const setTranslate = (el: HTMLElement | null, x: number, y: number): void => {
       if (!el) return
       // Zoom already sizes the main panel. The sister panels still need their scale transform during drag and snap.
@@ -614,17 +563,20 @@ export default function App(): JSX.Element {
         panelRef.current?.classList.add('panel-unmounted')
       }
       if (!dragging.current || !gameBounds) return
-      const nx = dragging.current.origOffsetX + ev.clientX - dragging.current.startX
-      const ny = dragging.current.origOffsetY + ev.clientY - dragging.current.startY
+      const nx = Math.min(
+        layout.maxOffsetX,
+        Math.max(layout.minOffsetX, dragging.current.origOffsetX + ev.clientX - dragging.current.startX),
+      )
+      const ny = Math.max(
+        0,
+        Math.min(layout.maxOffsetY, dragging.current.origOffsetY + ev.clientY - dragging.current.startY),
+      )
       dragOffsetRef.current = { x: nx, y: ny }
       setTranslate(wrapperRef.current, nx, ny)
       // Follow the drag live so the sister overlay stays glued to the main panel.
-      // sister vs. tier-sister are mounted under different views and are never
-      // both present at once, but applying to both is safe (setTranslate null-guards).
       setTranslate(sisterRef.current, nx, ny)
-      setTranslate(tierSisterRef.current, nx, ny)
       // Check snap proximity to mount points
-      const currentLeft = (basePanelLeft ?? 0) + nx
+      const currentLeft = basePanelLeft + nx
       const currentTop = PANEL_TOP + ny
       const leftDist = Math.hypot(currentLeft - leftMountX, currentTop - PANEL_TOP)
       const rightDist = Math.hypot(currentLeft - rightMountX, currentTop - PANEL_TOP)
@@ -641,7 +593,6 @@ export default function App(): JSX.Element {
       setSnapTarget(null)
       resetToIdentity(wrapperRef.current)
       resetToIdentity(sisterRef.current)
-      resetToIdentity(tierSisterRef.current)
       dragOffsetRef.current = { x: 0, y: 0 }
       setDragOffset({ x: 0, y: 0 })
       cancelDragRef.current = null
@@ -657,17 +608,16 @@ export default function App(): JSX.Element {
       const snap = snapTargetRef.current
       if (snap && wrapperRef.current) {
         const targetMountX = snap === 'left' ? leftMountX : rightMountX
-        const targetDx = targetMountX - (basePanelLeft ?? 0)
+        const targetDx = targetMountX - basePanelLeft
         const el = wrapperRef.current
         // Whichever sister is currently mounted (price-check or tier) rides the
         // same transition so it stays glued to the main panel during snap.
-        const sEls = [sisterRef.current, tierSisterRef.current]
+        const sister = sisterRef.current
         el.style.transition = 'transform 0.2s ease-out'
         setTranslate(el, targetDx, 0)
-        for (const sEl of sEls) {
-          if (!sEl) continue
-          sEl.style.transition = 'transform 0.2s ease-out'
-          setTranslate(sEl, targetDx, 0)
+        if (sister) {
+          sister.style.transition = 'transform 0.2s ease-out'
+          setTranslate(sister, targetDx, 0)
         }
         let settled = false
         const settle = (): void => {
@@ -679,11 +629,11 @@ export default function App(): JSX.Element {
           // transform update if the value matches what it last rendered
           el.style.left = `${targetMountX}px`
           resetToIdentity(el)
-          for (const sEl of sEls) resetToIdentity(sEl)
+          resetToIdentity(sister)
           dragOffsetRef.current = { x: 0, y: 0 }
           setDragOffset({ x: 0, y: 0 })
           panelRef.current?.classList.remove('panel-unmounted')
-          if (snap !== effectiveCursorSide) {
+          if (snap !== cursorSide) {
             setCursorSide(snap)
           }
           // Always clear the dock ghost — transitionend can miss when the view
@@ -725,27 +675,24 @@ export default function App(): JSX.Element {
     view === 'item' ||
     view === 'regex' ||
     view === 'audit' ||
+    view === 'livehits' ||
     view.startsWith('plugin:')
 
-  // Sister overlay pinned immediately adjacent to the main panel on the opposite side
-  // of where the main panel is mounted.
-  // Line the sister top with the main panel's content area: 30px nav row + 10px vertical
-  // padding + 1px border ~= 51px below the panel top. Panel and sister both scale
-  // inward from opposite outer edges, so sisterScaleOffset keeps their gap constant.
-  const sisterLeft = windowLocal
-    ? `calc(100vw - ${REGULAR_WINDOW_PANEL_MARGIN + SISTER_WIDTH}px)`
-    : effectiveCursorSide === 'left'
-      ? (basePanelLeft ?? 0) + PANEL_WIDTH + SISTER_GAP + sisterScaleOffset
-      : (basePanelLeft ?? 0) - SISTER_WIDTH - SISTER_GAP - sisterScaleOffset
-  const sisterTop = windowLocal ? REGULAR_WINDOW_PANEL_MARGIN + SISTER_NAV_OFFSET : PANEL_TOP + SISTER_NAV_OFFSET
-  // Bound the sister to the game window the same way the main panel is, minus the
-  // SISTER_NAV_OFFSET it already sits below. Scale divides out so the post-scale
-  // visual height fits within the game bounds.
-  const sisterMaxHeight = windowLocal
-    ? `calc(100vh - ${REGULAR_WINDOW_PANEL_MARGIN * 2 + SISTER_NAV_OFFSET}px)`
-    : gameBounds
-      ? (gameBounds.gameHeight - PANEL_TOP * 2 - 23 - SISTER_NAV_OFFSET) / overlayScale
-      : undefined
+  const [navHeight, setNavHeight] = useState(51)
+  useLayoutEffect(() => {
+    const title = panelRef.current?.firstElementChild
+    if (!hasSister || !(title instanceof HTMLElement)) return
+    const measure = () => setNavHeight(title.offsetHeight + 1)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(title)
+    return () => observer.disconnect()
+  }, [hasSister])
+  const sisterMaxHeight = Math.max(0, layout.fitHeight - navHeight)
+  // Short panels scroll their header controls together with the list.
+  const compactBelow = view === 'pricecheck' ? 460 : view === 'regex' ? 645 : 0
+  const compactClass = view === 'pricecheck' ? ' compact-price' : ' compact-regex'
+  const compact = contentMaxHeight < compactBelow * (settings?.fontScale ?? 1)
 
   // Compute baseTypes for the tier sister on the filter page. Uses the shared
   // getActiveMatch so the sister's items match whatever tier FilterPanel is showing.
@@ -791,7 +738,7 @@ export default function App(): JSX.Element {
   // hides the button. Wiki and PoEDB both have PoE1 and PoE2 sites.
   const externalLinkHandler = (target: ExternalLinkTarget, item: PoeItem | undefined): (() => void) | undefined => {
     if (!item || !poeVersion) return undefined
-    return () => window.api.openExternal(externalLinkUrl(target, item, poeVersion))
+    return () => window.api.openExternal(externalLinkUrl(target, item, poeVersion, locale))
   }
 
   // poe.ninja deep-link handler. Returns undefined when there's no item, no league
@@ -829,7 +776,7 @@ export default function App(): JSX.Element {
       <CurrencyLabelsProvider value={settings?.currencyLabelsAsText ?? false}>
         {view === 'item' && tierSisterOpen && overlayData && !isHidden && (
           <TierItemsSister
-            ref={tierSisterRef}
+            ref={attachSister}
             baseTypes={tierSisterData?.baseTypes ?? []}
             itemClass={tierSisterData?.itemClass ?? overlayData.item.itemClass}
             currentBaseType={overlayData.item.baseType}
@@ -837,11 +784,11 @@ export default function App(): JSX.Element {
             league={settings?.activeProfile?.league ?? ''}
             uniqueTier={tierSisterData?.uniqueTier}
             left={sisterLeft}
-            top={sisterTop}
+            top={PANEL_TOP + navHeight * frameScale}
             width={SISTER_WIDTH}
             dragOffset={dragOffset}
-            scale={overlayScale}
-            scaleOrigin={windowLocal ? 'top left' : effectiveCursorSide === 'left' ? 'top right' : 'top left'}
+            scale={frameScale}
+            scaleOrigin={cursorSide === 'left' ? 'top right' : 'top left'}
             maxHeight={sisterMaxHeight}
             onDrillDown={() => {
               drillDownPendingRef.current = true
@@ -850,17 +797,17 @@ export default function App(): JSX.Element {
         )}
         {view === 'pricecheck' && priceCheckData && !isHidden && (
           <SisterOverlay
-            ref={sisterRef}
+            ref={attachSister}
             itemName={priceCheckData.item.name}
             poeVersion={poeVersion ?? 1}
             league={priceCheckData.league}
             chaosPerDivine={priceCheckData.chaosPerDivine}
             left={sisterLeft}
-            top={sisterTop}
+            top={PANEL_TOP + navHeight * frameScale}
             width={SISTER_WIDTH}
             dragOffset={dragOffset}
-            scale={overlayScale}
-            scaleOrigin={windowLocal ? 'top left' : effectiveCursorSide === 'left' ? 'top right' : 'top left'}
+            scale={frameScale}
+            scaleOrigin={cursorSide === 'left' ? 'top right' : 'top left'}
             maxHeight={sisterMaxHeight}
           />
         )}
@@ -868,28 +815,24 @@ export default function App(): JSX.Element {
           leftMountX={leftMountX}
           rightMountX={rightMountX}
           panelTop={PANEL_TOP}
-          panelWidth={PANEL_WIDTH}
-          panelHeight={isHidden ? 0 : (panelRef.current?.offsetHeight ?? 0)}
-          snapTarget={windowLocal || isHidden ? null : snapTarget}
-          overlayScale={overlayScale}
+          panelWidth={layout.mountWidth}
+          panelHeight={isHidden ? 0 : (wrapperRef.current?.offsetHeight ?? 0)}
+          snapTarget={isHidden ? null : snapTarget}
         />
         <div
           ref={wrapperRef}
-          className="absolute"
+          className="absolute readable-ui"
+          data-testid="overlay-panel"
           style={{
-            top: windowLocal ? REGULAR_WINDOW_PANEL_MARGIN : PANEL_TOP,
-            left: windowLocal ? REGULAR_WINDOW_PANEL_MARGIN : (basePanelLeft ?? 0),
-            // The right mount uses the unscaled width. Offset the width difference
-            // to keep the right edge anchored (the panel is sized by zoom, #662).
-            marginLeft: windowLocal || effectiveCursorSide === 'left' ? 0 : PANEL_WIDTH * (1 - overlayScale),
-            width: windowLocal ? nativePanelWidth : PANEL_WIDTH * overlayScale,
-            height: windowLocal ? nativePanelHeight : undefined,
+            top: PANEL_TOP,
+            left: basePanelLeft,
+            width: layout.visualWidth,
             display: isHidden ? 'none' : 'block',
             transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)`,
           }}
         >
           {/* Size content at its final scale before Chromium animates the panel (#337). */}
-          <div style={{ zoom: overlayScale, width: windowLocal ? '100%' : PANEL_WIDTH }}>
+          <div style={{ zoom, width: contentWidth }}>
             <div
               ref={panelRef}
               key={isHidden ? 'hidden' : `show-${showCountRef.current}`}
@@ -900,37 +843,35 @@ export default function App(): JSX.Element {
               }}
               style={{
                 animation:
-                  windowLocal || isHidden || showAnimDone.current || skipAnimRef.current
+                  isHidden || showAnimDone.current || skipAnimRef.current
                     ? 'none'
                     : closing
                       ? isMounted
-                        ? effectiveCursorSide === 'left'
+                        ? cursorSide === 'left'
                           ? 'panel-slide-out-left 0.15s ease-in both'
                           : 'panel-slide-out 0.15s ease-in both'
                         : 'panel-fade-out 0.15s ease-in both'
                       : isMounted
-                        ? effectiveCursorSide === 'left'
-                          ? 'panel-slide-in-left 0.2s ease-out both'
-                          : 'panel-slide-in 0.2s ease-out both'
-                        : 'panel-fade-in 0.15s ease-out both',
-                width: windowLocal ? '100%' : PANEL_WIDTH,
-                height: windowLocal ? '100%' : undefined,
-                maxHeight: windowLocal
-                  ? undefined
-                  : gameBounds
-                    ? (gameBounds.gameHeight - PANEL_TOP * 2 - 23) / overlayScale
-                    : 'calc(100vh - 16px)',
-                borderRadius: isMounted
-                  ? windowLocal || effectiveCursorSide === 'left'
-                    ? '0 10px 10px 0'
-                    : '10px 0 0 10px'
-                  : '10px',
-                borderLeft: isMounted && effectiveCursorSide === 'left' ? 'none' : '1px solid var(--border)',
-                borderRight: isMounted && effectiveCursorSide === 'right' ? 'none' : '1px solid var(--border)',
+                        ? cursorSide === 'left'
+                          ? 'panel-slide-in-left 0.2s ease-out'
+                          : 'panel-slide-in 0.2s ease-out'
+                        : 'panel-fade-in 0.15s ease-out',
+                maxHeight: contentMaxHeight,
+                // Room for the resize grips.
+                paddingBottom: settings?.overlayResizable ? 6 : 0,
+                paddingRight: settings?.overlayResizable && cursorSide === 'left' ? 5 : 0,
+                borderRadius: isMounted ? (cursorSide === 'left' ? '0 10px 10px 0' : '10px 0 0 10px') : '10px',
+                borderLeft: isMounted && cursorSide === 'left' ? 'none' : '1px solid var(--border)',
+                borderRight: isMounted && cursorSide === 'right' ? 'none' : '1px solid var(--border)',
                 boxShadow: '0 8px 32px rgba(0,0,0,0.7)',
               }}
             >
               <TitleBar
+                panelWidth={layout.width}
+                maxHeight={Math.max(44, layout.maxHeight * 0.4)}
+                scale={frameScale / zoom}
+                zoomPercent={showZoom ? Math.round(zoom * 100) : undefined}
+                fontScale={settings?.fontScale}
                 view={view}
                 overlayData={overlayData}
                 poeVersion={poeVersion}
@@ -939,6 +880,8 @@ export default function App(): JSX.Element {
                 hiddenTabs={new Set((settings?.hiddenTabs ?? []).filter(isHideableTabKey))}
                 hiddenPluginTabIds={new Set(settings?.hiddenPluginTabIds ?? [])}
                 pluginTabs={pluginTabs.map((t) => ({ pluginId: t.pluginId, label: t.label, icon: t.icon }))}
+                showLiveHits={liveHits.hits.length > 0}
+                unseenLiveHits={liveHits.unseen}
                 onSetView={setView}
                 onClose={close}
                 onMouseDown={handleTitleBarMouseDown}
@@ -965,40 +908,18 @@ export default function App(): JSX.Element {
                 }}
               />
 
-              <PlatformBanners enabled={settings?.platformSettingsAvailable ?? false} />
-
               {view === 'item' && settings?.activeProfile?.filterPath && (
-                <FilterInfoBanner
-                  filterPath={settings.activeProfile.filterPath}
-                  updatedOnlineFilters={updatedOnlineFilters}
-                  checkingUpdate={checkingUpdate}
-                  updatingFilter={updatingFilter}
-                  mergeMessage={mergeMessage}
-                  onQuickUpdate={() => window.api.quickUpdateFilter()}
-                  onCheckForUpdate={async () => {
-                    await window.api.checkForOnlineUpdate()
-                  }}
-                  onFilterUpdated={(activeFile) => {
-                    setUpdatedOnlineFilters((prev) => {
-                      const next = new Set(prev)
-                      for (const name of prev) {
-                        if (name.replace(/[<>:"/\\|?*]/g, '_') + '-local' === activeFile) next.delete(name)
-                      }
-                      return next
-                    })
-                  }}
-                  onMergeMessage={setMergeMessage}
-                  onSetUpdatingFilter={setUpdatingFilter}
-                  onSetCheckingUpdate={setCheckingUpdate}
-                />
+                <FilterInfoBanner filterPath={settings.activeProfile.filterPath} filterSync={filterSync} />
               )}
 
               {/* Content */}
               <div
                 ref={contentRef}
+                style={view === 'regex' ? { containerType: 'inline-size', containerName: 'regex' } : undefined}
                 className={
                   (isFullHeightView ? 'flex flex-col flex-1 overflow-hidden' : 'flex-1 overflow-y-auto p-3') +
-                  ' relative'
+                  ' relative' +
+                  (compact ? compactClass : '')
                 }
               >
                 <PluginErrorBanner broken={brokenPlugins} onDismiss={dismissBrokenPlugin} />
@@ -1006,6 +927,7 @@ export default function App(): JSX.Element {
                 <ErrorBanner message={settingsError} tone={settingsErrorTone} />
                 {view === 'setup' && settings && (
                   <SettingsPanel
+                    layout={layout}
                     settings={settings}
                     onSettingsChange={(s) => setSettings(s)}
                     mode="overlay"
@@ -1013,13 +935,6 @@ export default function App(): JSX.Element {
                     currentItem={overlayData?.item}
                     onError={showSettingsError}
                     tabRequest={settingsTabRequest}
-                    onOnlineFilterUpdated={(name) =>
-                      setUpdatedOnlineFilters((prev) => {
-                        const next = new Set(prev)
-                        next.delete(name)
-                        return next
-                      })
-                    }
                   />
                 )}
                 {view === 'no-filter' && (
@@ -1045,33 +960,35 @@ export default function App(): JSX.Element {
                   </>
                 )}
                 {view === 'item' && overlayData && (
-                  <FilterPanel
-                    key={searchId}
-                    data={overlayData}
-                    selectedBpIndex={selectedBpIndex}
-                    onSelectBp={setSelectedBpIndex}
-                    selectedQualityBpIndex={selectedQualityBpIndex}
-                    onSelectQualityBp={setSelectedQualityBpIndex}
-                    selectedStrandBpIndex={selectedStrandBpIndex}
-                    onSelectStrandBp={setSelectedStrandBpIndex}
-                    onClose={close}
-                    onOpenAudit={() => {
-                      setAuditBlockIndex(null)
-                      setView('audit')
-                    }}
-                    onOpenTools={features.socketRecolor ? () => setView('tools') : undefined}
-                    onOpenDustExplore={features.dustExplorer ? () => setView('dust') : undefined}
-                    onOpenDivExplore={features.divCards ? () => setView('divcards') : undefined}
-                    onOpenWiki={externalLinkHandler('wiki', overlayData?.item)}
-                    onOpenPoeDb={externalLinkHandler('poedb', overlayData?.item)}
-                    onOpenNinja={ninjaLinkHandler(overlayData?.item, overlayData?.priceInfo)}
-                    tierSisterOpen={tierSisterOpen}
-                    onToggleTierSister={() => setTierSisterOpen((v) => !v)}
-                    tierSisterSide={effectiveCursorSide === 'left' ? 'right' : 'left'}
-                    currentZone={currentZone}
-                    useCurrentZoneAreaLevel={settings?.useCurrentZoneAreaLevel ?? false}
-                    onToggleZoneAreaLevel={handleToggleZoneAreaLevel}
-                  />
+                  <div className={filterSync.locked ? 'pointer-events-none opacity-50' : undefined}>
+                    <FilterPanel
+                      key={searchId}
+                      data={overlayData}
+                      selectedBpIndex={selectedBpIndex}
+                      onSelectBp={setSelectedBpIndex}
+                      selectedQualityBpIndex={selectedQualityBpIndex}
+                      onSelectQualityBp={setSelectedQualityBpIndex}
+                      selectedStrandBpIndex={selectedStrandBpIndex}
+                      onSelectStrandBp={setSelectedStrandBpIndex}
+                      onClose={close}
+                      onOpenAudit={() => {
+                        setAuditBlockIndex(null)
+                        setView('audit')
+                      }}
+                      onOpenTools={features.socketRecolor ? () => setView('tools') : undefined}
+                      onOpenDustExplore={features.dustExplorer ? () => setView('dust') : undefined}
+                      onOpenDivExplore={features.divCards ? () => setView('divcards') : undefined}
+                      onOpenWiki={externalLinkHandler('wiki', overlayData?.item)}
+                      onOpenPoeDb={externalLinkHandler('poedb', overlayData?.item)}
+                      onOpenNinja={ninjaLinkHandler(overlayData?.item, overlayData?.priceInfo)}
+                      tierSisterOpen={tierSisterOpen}
+                      onToggleTierSister={() => setTierSisterOpen((v) => !v)}
+                      tierSisterSide={cursorSide === 'left' ? 'right' : 'left'}
+                      currentZone={currentZone}
+                      useCurrentZoneAreaLevel={settings?.useCurrentZoneAreaLevel ?? false}
+                      onToggleZoneAreaLevel={handleToggleZoneAreaLevel}
+                    />
+                  </div>
                 )}
                 {view === 'tools' && overlayData && features.socketRecolor && (
                   <SocketRecolor
@@ -1089,9 +1006,15 @@ export default function App(): JSX.Element {
                       item={priceCheckData.item}
                       priceInfo={priceCheckData.priceInfo}
                       statFilters={priceCheckData.statFilters}
+                      hideBondedMods={!settings?.tradeShowBondedMods}
+                      modHighlight={settings?.tradeModHighlight}
+                      showNudger={settings?.tradeShowNudger}
+                      showSearchLabels={settings?.tradeShowSearchLabels}
+                      searchOnHover={settings?.tradeSearchOnHover}
                       league={priceCheckData.league}
                       poeVersion={poeVersion ?? 1}
                       chaosPerDivine={priceCheckData.chaosPerDivine}
+                      poe2ChaosPerDivine={priceCheckData.poe2ChaosPerDivine}
                       divineGraph={priceCheckData.divineGraph}
                       unidCandidates={priceCheckData.unidCandidates}
                       sessionId={priceCheckData.sessionId}
@@ -1121,10 +1044,18 @@ export default function App(): JSX.Element {
                   // hydrates with the PoE1 default, locking in the wrong namespace.
                   // Also gate on settings so the hotkey bind row has live data.
                   <div className="flex-col flex-1 min-h-0" style={{ display: view === 'regex' ? 'flex' : 'none' }}>
-                    <RegexTool settings={settings} update={updateSetting} tryHotkey={regexTryHotkey} />
+                    <RegexTool
+                      // Mounts hidden before the game attaches, so wait for the real height.
+                      initialSaveOpen={
+                        gameBounds && view === 'regex' ? contentMaxHeight > 720 * (settings.fontScale ?? 1) : undefined
+                      }
+                      settings={settings}
+                      update={updateSetting}
+                      tryHotkey={regexTryHotkey}
+                    />
                   </div>
                 )}
-                {view === 'audit' && overlayData && overlayData.matches.length > 0 && (
+                {view === 'audit' && overlayData && (
                   <AuditView
                     overlayData={overlayData}
                     selectedBpIndex={selectedBpIndex}
@@ -1135,6 +1066,7 @@ export default function App(): JSX.Element {
                     onSelectItem={() => setView('item')}
                   />
                 )}
+                {view === 'livehits' && <LiveHitsPanel state={liveHits} notify={liveNotify} />}
                 {view.startsWith('plugin:') && (
                   <PluginTabHost
                     pluginTabs={pluginTabs}
@@ -1174,6 +1106,16 @@ export default function App(): JSX.Element {
               </div>
             </div>
           </div>
+          {!isHidden && !closing && settings?.overlayResizable && (
+            <PanelResize
+              side={cursorSide}
+              layout={layout}
+              size={settings.overlaySize ?? {}}
+              beforeResize={rememberRow}
+              preview={setResizePreview}
+              commit={(size) => updateSetting('overlaySize', size)}
+            />
+          )}
         </div>
         <PluginHost
           ready={poeVersion !== null}
@@ -1187,7 +1129,7 @@ export default function App(): JSX.Element {
           onOpenExternal={(url) => window.api.openExternal(url)}
           onTabsChange={setPluginTabs}
           onOpenPluginTab={(pluginId) => {
-            setView(`plugin:${pluginId}` as View)
+            openView(`plugin:${pluginId}` as View)
             void window.api.pluginShowOverlay()
           }}
           onCopyAndEvaluateItem={(opts) => window.api.pluginTriggerMainHotkey(opts)}

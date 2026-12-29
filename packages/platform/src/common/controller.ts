@@ -1,20 +1,24 @@
 import { OverlayController } from 'electron-overlay-window'
 import type { WindowTracker } from '../types'
 
-/** Game window state the controller reports for every backend. */
-export type ControllerState = 'events' | 'targetBounds' | 'targetHasFocus'
-
-/** Methods with a controller or no-op default that a backend may omit. */
-type ControllerDefaults = 'setTargetTitles' | 'focusTarget' | 'activateOverlay' | 'setInputRects'
+type ControllerMembers =
+  | 'events'
+  | 'targetBounds'
+  | 'targetHasFocus'
+  | 'overlayActive'
+  | 'setTargetTitles'
+  | 'focusTarget'
+  | 'activateOverlay'
 
 /** A window tracker over electron-overlay-window's controller. Backends that
  *  track the game differently still report through the controller, replacing
- *  its methods and emitting its events, so these members read it at call time. */
+ *  its methods and emitting its events, so these members read it at call time.
+ *  Title and focus calls may be wrapped instead. */
 export function controllerTracker(
-  backend: Omit<WindowTracker, ControllerState | ControllerDefaults> & Partial<Pick<WindowTracker, ControllerDefaults>>,
+  backend: Omit<WindowTracker, ControllerMembers> &
+    Partial<Pick<WindowTracker, 'overlayActive' | 'setTargetTitles' | 'focusTarget' | 'activateOverlay'>>,
 ): WindowTracker {
   return {
-    setInputRects: () => {},
     events: {
       on: (event, listener) => {
         OverlayController.events.on(event, listener)
@@ -26,6 +30,7 @@ export function controllerTracker(
     get targetHasFocus() {
       return OverlayController.targetHasFocus
     },
+    overlayActive: () => false,
     setTargetTitles: (titles) => OverlayController.setTargetTitles(titles),
     focusTarget: () => OverlayController.focusTarget(),
     activateOverlay: () => OverlayController.activateOverlay(),

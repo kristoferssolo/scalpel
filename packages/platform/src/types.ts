@@ -1,26 +1,13 @@
 import type { BrowserWindow, BrowserWindowConstructorOptions, NativeImage, Point, Rectangle } from 'electron'
 
 /** The desktop integration selected for this process. */
-export type BackendId = 'windows' | 'macos' | 'x11' | 'window' | 'hyprland' | 'layer-shell' | 'kwin-layer-shell'
-
-/** A compositor proven to be running from runtime facts (socket or CLI), used
- *  when the environment does not name the desktop. */
-export type RuntimeDesktop = 'hyprland' | 'niri' | 'sway' | 'umbriel'
+export type BackendId = 'windows' | 'macos' | 'x11' | 'hyprland'
 
 /** Process facts backend selection depends on. */
 export interface PlatformEnv {
   platform: NodeJS.Platform
   env: Record<string, string | undefined>
   argv: readonly string[]
-  /** Resolved by `currentEnv()` from compositor sockets/CLI. `null` means
-   *  probed with no match; `undefined` (hand-built test envs) skips probing. */
-  runtimeDesktop?: RuntimeDesktop | null
-}
-
-/** Minimal per-window facts a compositor reports for game-mode detection. */
-export interface CompositorWindowInfo {
-  readonly title: string
-  readonly xwayland?: boolean
 }
 
 export interface Traits {
@@ -29,8 +16,14 @@ export interface Traits {
    *  through compositor requests, and pointer hit tests read
    *  `cursor.trackerPoint()` because hook coordinates are unreliable. */
   readonly compositorFocus: boolean
-  /** A regular focusable window: no game attach, click-through, or input shaping. */
-  readonly windowLocal?: boolean
+  /** The tracker and input hook report positions in Electron DIP, not physical
+   *  pixels, so nothing may divide them by a display's scale factor. */
+  readonly dipCoordinates: boolean
+  /** Scalpel's own hotkeys and pasting in the game use Command; the game's other
+   *  shortcuts, such as item copy, still use Control.
+   *  Injected keys also carry only the modifiers this process pressed, never the
+   *  ones the user is holding. */
+  readonly commandKey: boolean
 }
 
 export interface InputKeyEvent {
@@ -74,17 +67,19 @@ export interface InputHook {
   stop(): void
   keyTap(key: number, modifiers?: number[]): void
   keyToggle(key: number, state: 'down' | 'up'): void
-  /** Send a whole combo as one coherent sequence, resolving when it has been
-   *  handed to the OS. Modifiers first, the main key last. */
-  injectCombo(keys: readonly number[]): Promise<void>
-  /** Whether `keyToggle` can hold a key down across calls. When false (wtype),
-   *  a combo must go out through `injectCombo`. */
-  readonly holdsKeys: boolean
   /** Whether listeners also receive the keys this process injects. */
   readonly seesInjectedKeys: boolean
   /** Whether the user physically holds `key`, or null when injected keys make
    *  that unknowable. */
   physicallyHeld(key: number): boolean | null
+  /** Whether mouse events come from polling because the hook delivers none.
+   *  Wheel events are missing while this is true. */
+  mousePolled(): boolean
+  /** The keycode this hook reports, under the keyboard layout now active, for
+   *  the key at the US-layout position `positionKeycode` (a `Key` value). The
+   *  identity where the hook already reports positions; on Windows uiohook
+   *  reports the layout's virtual key instead, so the result can differ. */
+  layoutKeycode(positionKeycode: number): number
 }
 
 /** OS-level shortcuts that fire while another application has focus. */
@@ -121,7 +116,7 @@ export interface CaptureFrame {
 /** Which gate closed on a grab that produced nothing. Every one of these used to
  *  be an indistinguishable `null`, which is exactly why the radial backdrop's
  *  intermittent failure took a developer panel to find. */
-export type CaptureFailure = 'focus' | 'bounds' | 'no-source' | 'empty-frame' | 'geometry' | 'error'
+export type CaptureFailure = 'permission' | 'focus' | 'bounds' | 'no-source' | 'empty-frame' | 'geometry' | 'error'
 
 export type CaptureResult = { frame: CaptureFrame } | { frame: null; failure: CaptureFailure }
 
@@ -145,9 +140,6 @@ export interface CaptureOptions {
    *  Every other caller - panel detection's polling, the plugin capture API -
    *  is ambient and must keep the gate. */
   skipFocusGate?: boolean
-  /** Active profile's game title. Lets compositor capture pick the right PoE
-   *  window when both variants are open, without changing X11/Windows callers. */
-  title?: string
 }
 
 /** A capturable window source for a live stream of the game. */
@@ -206,15 +198,6 @@ export interface TrackerEvents {
   on<K extends keyof TrackerEventMap>(event: K, listener: TrackerEventMap[K]): void
 }
 
-/** Interactive region in a window's own CSS pixels. Native layer-shell
- *  surfaces use it to open their input region; X11 ignores it. */
-export interface InputRect {
-  left: number
-  top: number
-  width: number
-  height: number
-}
-
 /** Finds the game window, follows its bounds and focus, and keeps the attached
  *  main overlay window over it. */
 export interface WindowTracker {
@@ -223,6 +206,9 @@ export interface WindowTracker {
    *  Windows and X11). Zero-sized before a game window is found. */
   readonly targetBounds: Rectangle
   readonly targetHasFocus: boolean
+  /** True when the backend is holding `_NET_ACTIVE_WINDOW` on the overlay without
+   *  native X input focus (wlroots), so focus checks treat the overlay as active. */
+  overlayActive(): boolean
   /** Game window bounds in Electron DIP, or null without a game window. */
   gameBounds(win?: BrowserWindow | null): Rectangle | null
   /** Attaches the main overlay window to the first game window matching one of
@@ -240,8 +226,6 @@ export interface WindowTracker {
   overlayWindowOptions(): BrowserWindowConstructorOptions
   /** Prepares a newly constructed overlay window for the backend. */
   adoptOverlay(win: BrowserWindow): void
-  /** Sets the window's interactive regions, in CSS pixels. */
-  setInputRects(win: BrowserWindow, rects: readonly InputRect[]): void
   /** Called right before an overlay window is shown over the game. */
   beforeOverlayShow(win: BrowserWindow, gameTitle: string): void
 }
@@ -259,18 +243,5 @@ export interface Platform {
   isElevated(): boolean
 }
 
-/** Process-wide services a backend can replace. A session that hides its
- *  clipboard from unfocused windows, has no global shortcut service, or cannot
- *  be driven through uiohook supplies its own implementation here. */
-export interface BackendServices {
-  readonly input: InputHook
-  readonly shortcuts: GlobalShortcuts
-  readonly clipboard: Clipboard
-}
-
-/** The parts of a platform that differ between backends. Services are optional:
- *  every backend uses the shared Electron/uiohook implementations unless it
- *  needs to replace one of them. */
-export type Backend = Pick<Platform, 'traits' | 'capture' | 'cursor' | 'windowTracker'> & {
-  readonly services?: Partial<BackendServices>
-}
+/** The parts of a platform that differ between backends. */
+export type Backend = Pick<Platform, 'traits' | 'capture' | 'cursor' | 'windowTracker'>

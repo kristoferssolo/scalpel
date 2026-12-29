@@ -1,0 +1,339 @@
+import { createStore } from 'zustand/vanilla'
+import type { LearnRequest } from '../background/corrections'
+import type { ItemModsRequest } from '../background/mod-pools'
+import type { Enhancer } from './enhancers'
+import { queryForDeadSearch } from '../bookmarks/dead-search'
+import { createAllEnhancers } from '../enhancers'
+import { filterLabelPatterns } from '../enhancers/highlight-stats'
+import { showDeadGroups } from '../enhancers/regroup-similars'
+import { createHistoryStore } from '../history/store'
+import type { PagePort } from '../link/client'
+import { createLiveReporter } from '../link/live'
+import { isTradePath, startPageLink } from '../link/page'
+import { ListingStore } from '../listings/store'
+import type { Listing } from '../listings/types'
+import { createPinsStore, type PinsState } from '../pins/store'
+import { createSettingsStore } from '../settings/store'
+import { type ThemeId, themeFor } from '../settings/theme'
+import type { FromScalpelState, MountSidebar } from '../sidebar/contract'
+import { scrollbarRoom } from '../sidebar/layout'
+import { createLayoutState } from '../sidebar/layout-state'
+import { type Game, parseTradeLocation } from '../site/location'
+import { recoverDeadSlug } from '../site/open'
+import { recommendTitle, searchedMods } from '../site/search-title'
+import { bundledSelectors, parseSelectorTable, type SelectorTable } from '../site/selectors'
+import type { ChangeHub, KeyValueStore } from '../storage/kv'
+import type { PersistedStore } from '../storage/persist'
+import { askForLiveSocket, connectTap } from '../tap/connect'
+import { askForLookup } from '../tap/lookup'
+import { createCurrentSearch } from './current-search'
+import { explainFailedSearch } from './failed-search'
+import { featureHealth } from './health'
+import { startItemMods } from './item-mods'
+import { createItemModsChip } from './item-mods-chip'
+import { startItemModsLearn } from './item-mods-learn'
+import { takeOverItemMods } from './item-mods-takeover'
+import { type MountController, startMount } from './mount'
+import { startNumberFields } from './number-fields'
+import { createSearchLogger } from './search-log'
+import { syncEnhancerSettings } from './settings-sync'
+import { setTheme } from './shadow'
+import { removeDeadSidebar, type SidebarController, startSidebar } from './sidebar-host'
+import { startStatPrefix } from './stat-prefix'
+
+export interface ContentAppDeps {
+  win: Window
+  kv: KeyValueStore
+  hub: ChangeHub
+  /** Loads the sidebar bundle (React and pages) and returns its mount function. */
+  loadSidebar(): Promise<MountSidebar>
+  /** Asks the background for the cached or remote selector table; anything invalid keeps the bundled one. */
+  requestSelectors(): Promise<unknown>
+  /** Asks the background for a search that matches a bookmark's title; null when the title names nothing. */
+  rebuildQuery(game: Game, title: string): Promise<unknown>
+  /** Asks the background which stats an item can't have. */
+  requestItemMods(m: ItemModsRequest): Promise<unknown>
+  /** Hands the background listings from the results, to learn what the item mod filter wrongly hides. */
+  learnItemMods(m: LearnRequest): Promise<unknown>
+  /** Opens the port that tells the background a trade page is here (the link to the Scalpel app). Not on Firefox. */
+  connectLink?: () => PagePort
+  /** The page URL (default: the window's). */
+  getUrl?: () => string
+  /** The row enhancers (default: all of them). */
+  enhancers?: (pins: PersistedStore<PinsState>) => Enhancer[]
+}
+
+export interface ContentApp {
+  stop(): void
+}
+
+/**
+ * The content script's whole lifetime on a trade-site page. It runs on every page of the site
+ * (R31: the SPA never re-injects scripts on a client-side route), so everything visible is gated on
+ * `parseTradeLocation`: the sidebar and its page offset exist only on trade routes and are removed
+ * completely when a route leaves them; the row observer mounts only on search pages.
+ */
+export function startContentApp(deps: ContentAppDeps): ContentApp {
+  const { win, kv, hub } = deps
+  removeDeadSidebar(win.document)
+  const getUrl = deps.getUrl ?? (() => win.location.href)
+  const store = new ListingStore()
+  const search = createCurrentSearch()
+  const settingsStore = createSettingsStore({ kv, hub })
+  const settingsReady = settingsStore.hydrate().catch(() => {})
+  const historyStore = createHistoryStore({ kv, hub })
+  const historyReady = historyStore.hydrate().catch(() => {})
+  // One pins store for the row buttons and the sidebar's Pinned page.
+  const pinsStore = createPinsStore({ kv, hub })
+  void pinsStore.hydrate().catch(() => {})
+  let stopped = false
+
+  // Start from the bundled table; swap the background's verified one in when it arrives.
+  let table: SelectorTable = bundledSelectors
+  void deps
+    .requestSelectors()
+    .then((raw) => {
+      const t = parseSelectorTable(raw)
+      if (t && !stopped) table = t
+    })
+    .catch(() => {})
+
+  // A legacy slug the site no longer has: swap in the bookmark's query, or one rebuilt from its title.
+  const openedAt = getUrl()
+  const here = parseTradeLocation(openedAt)
+  if (here) {
+    const sel = table.games[here.game]
+    showDeadGroups(win.document, sel.resultRow)
+    void recoverDeadSlug(win, sel, { findQuery: (loc) => queryForDeadSearch(kv, loc, deps.rebuildQuery) })
+      .then((r) => (r === 'none' ? explainFailedSearch(win, sel, openedAt, () => askForLookup(win)) : undefined))
+      .catch(() => {})
+  }
+
+  const routeListeners = new Set<() => void>()
+  const notifyRoute = () => {
+    for (const cb of [...routeListeners]) {
+      try {
+        cb()
+      } catch {
+        // a broken listener must not stop the others
+      }
+    }
+  }
+
+  // The card for what Scalpel price checked. Held here, so it waits while the sidebar is collapsed.
+  const fromScalpel = createStore<FromScalpelState>((set) => ({
+    handoff: null,
+    dismiss: () => set({ handoff: null }),
+  }))
+
+  // Only trade pages link to Scalpel: the link starts when the route reaches one and stops when it leaves.
+  const { connectLink } = deps
+  let link: ReturnType<typeof startPageLink> | null = null
+  let live: ReturnType<typeof createLiveReporter> | null = null
+  if (connectLink) {
+    const syncLink = () => {
+      if (!isTradePath(getUrl())) {
+        link?.stop()
+        link = null
+      } else if (link) link.routeChanged()
+      else
+        link = startPageLink({
+          win,
+          connect: connectLink,
+          getUrl,
+          onHandoff: (handoff) => fromScalpel.setState({ handoff }),
+        })
+    }
+    syncLink()
+    routeListeners.add(syncLink)
+
+    const reporter = createLiveReporter({
+      getUrl,
+      getSearch: search.queryOf,
+      getLabels: (game) => filterLabelPatterns(win.document, table.games[game].filterLabel),
+      askSocket: () => askForLiveSocket(win),
+      ready: settingsReady,
+      isMuted: (slug) => settingsStore.getState().settings.liveMuted.includes(slug),
+      send: (m) => link?.sendLive(m),
+    })
+    live = reporter
+    routeListeners.add(reporter.onRoute)
+    store.onPut((ids) => reporter.onPut(ids.map((id) => store.get(id)).filter((l): l is Listing => l !== undefined)))
+  }
+
+  const logSearch = createSearchLogger({
+    getHistory: () => historyStore.getState(),
+    ready: historyReady,
+    getUrl,
+    title: (game) => recommendTitle(win.document, table.games[game]),
+    mods: (game, query) => searchedMods(win.document, table.games[game], query),
+  })
+
+  let mount: MountController | null = null
+  // The site can go from one game to the other without a page load, so this follows the route too.
+  let theme: ThemeId | null = null
+  const syncTheme = () => {
+    const game = parseTradeLocation(getUrl())?.game
+    if (!game || stopped) return
+    const next = themeFor(settingsStore.getState().settings.theme, game)
+    if (next === theme) return
+    theme = next
+    setTheme(win.document, next)
+    // The mod highlights are colors on the site's own elements.
+    mount?.refreshEnhancers()
+  }
+  routeListeners.add(syncTheme)
+  const offTheme = settingsStore.subscribe(syncTheme)
+  const offTap = connectTap(
+    win,
+    store,
+    (msg) => {
+      const q = (msg.request as { query?: unknown } | null)?.query
+      search.setFromTap(q ?? null, msg.response.id)
+      live?.onSearch(msg.response.result)
+      logSearch(msg)
+    },
+    () => mount?.routeChanged(),
+    live?.onLiveSocket,
+  )
+
+  // The row observer prepares on mount, so it waits for the stored settings: a feature the user
+  // turned off must not prepare (and fetch) once under the defaults. Taps that land before then
+  // still update `search`, which the mount reads when it starts.
+  void settingsReady.then(() => {
+    if (stopped) return
+    syncTheme()
+    mount = startMount({
+      win,
+      store,
+      enhancers: (deps.enhancers ?? ((pins) => createAllEnhancers({ pins })))(pinsStore),
+      selectors: () => table,
+      settings: () => settingsStore.getState().settings,
+      search,
+      getUrl,
+      // Every URL change, from any feed (tap route message, history patch, popstate, poll).
+      onUrlChange: notifyRoute,
+    })
+  })
+  // Only enhancer toggles re-run rows; sidebar layout changes must not. A feature turned on
+  // re-prepares (it skipped its prepare while off); one turned off only needs its rows cleaned.
+  const offSettings = syncEnhancerSettings(settingsStore, (turnedOn) =>
+    turnedOn.length > 0 ? mount?.rePrepare(turnedOn) : mount?.refreshEnhancers(),
+  )
+
+  const offTakeover = takeOverItemMods(win.document, () => stopItemMods())
+  const itemModsChip = createItemModsChip(win.document, { onShowAll: () => itemMods.showAll() })
+  const itemMods = startItemMods(win, {
+    on: () => settingsStore.getState().settings.itemMods,
+    game: () => parseTradeLocation(getUrl())?.game ?? null,
+    request: deps.requestItemMods,
+    render: itemModsChip.render,
+  })
+  routeListeners.add(itemMods.routeChanged)
+  const offItemMods = settingsStore.subscribe(itemMods.settingsChanged)
+  const offItemModsLearn = startItemModsLearn(win, {
+    active: () => settingsStore.getState().settings.itemMods || itemMods.used(),
+    where: () => parseTradeLocation(getUrl()),
+    send: deps.learnItemMods,
+    learned: itemMods.refresh,
+  })
+
+  const offStatPrefix = startStatPrefix(win.document, {
+    fuzzy: () => settingsStore.getState().settings.fuzzyStats && isTradePath(getUrl()),
+    backtick: () => isTradePath(getUrl()),
+    onBacktick: itemMods.flip,
+  })
+
+  let itemModsStopped = false
+  /** Once only: a second time, it would take the list of the copy that took over off the box. */
+  const stopItemMods = () => {
+    if (itemModsStopped) return
+    itemModsStopped = true
+    offTakeover()
+    offItemMods()
+    offItemModsLearn()
+    itemMods.stop()
+    itemModsChip.remove()
+    offStatPrefix()
+  }
+
+  const pageOption = (key: 'wheelNumbers' | 'scrubNumbers' | 'compactHeader') => () =>
+    settingsStore.getState().settings[key] && isTradePath(getUrl())
+  const numberFields = startNumberFields(win.document, {
+    wheel: pageOption('wheelNumbers'),
+    scrub: pageOption('scrubNumbers'),
+  })
+  routeListeners.add(numberFields.sync)
+  const offNumberFields = settingsStore.subscribe(numberFields.sync)
+
+  // The look is in compact-header.css.
+  const compactHeaderOn = pageOption('compactHeader')
+  const syncHeader = () =>
+    void win.document.documentElement.toggleAttribute('data-st-compact-header', compactHeaderOn())
+  routeListeners.add(syncHeader)
+  const offHeader = settingsStore.subscribe(syncHeader)
+
+  // Per tab (R32): the open/closed state lives here, so it survives leaving and re-entering /trade.
+  // Session storage carries it over page loads; merely touching it can throw when it is blocked.
+  let session: Storage | undefined
+  try {
+    session = win.sessionStorage
+  } catch {}
+  const layout = createLayoutState(settingsStore, session)
+  let sidebar: SidebarController | null = null
+  let settingsLoaded = false
+  const syncSidebar = () => {
+    if (stopped || !settingsLoaded) return
+    const onTrade = parseTradeLocation(getUrl()) !== null
+    if (onTrade && !sidebar) {
+      sidebar = startSidebar({
+        win,
+        settings: settingsStore,
+        history: historyStore,
+        pins: pinsStore,
+        layout,
+        health: featureHealth,
+        search,
+        fromScalpel,
+        onRoute(cb) {
+          routeListeners.add(cb)
+          return () => void routeListeners.delete(cb)
+        },
+        selectors: () => table,
+        load: deps.loadSidebar,
+        scrollbarRoom: import.meta.env.FIREFOX ? scrollbarRoom(win.document) : 0,
+      })
+    } else if (!onTrade && sidebar) {
+      sidebar.stop()
+      sidebar = null
+    }
+  }
+  routeListeners.add(syncSidebar)
+  // The sidebar waits for settings so it opens in the saved layout, not the defaults.
+  void settingsReady.then(() => {
+    settingsLoaded = true
+    syncSidebar()
+  })
+
+  return {
+    stop() {
+      stopped = true
+      link?.stop()
+      link = null
+      offTap()
+      offSettings()
+      offTheme()
+      stopItemMods()
+      offNumberFields()
+      numberFields.stop()
+      offHeader()
+      win.document.documentElement.removeAttribute('data-st-compact-header')
+      mount?.stop()
+      mount = null
+      sidebar?.stop()
+      sidebar = null
+      routeListeners.clear()
+      for (const s of [settingsStore, historyStore, pinsStore]) s.dispose()
+    },
+  }
+}

@@ -10,12 +10,17 @@ const mock = vi.hoisted(() => {
       | { x: number; y: number; width: number; height: number }
       | undefined,
   }
-  return { state, getSources: vi.fn(), getDisplayNearestPoint: vi.fn() }
+  return { state, getSources: vi.fn(), getDisplayNearestPoint: vi.fn(), screenToDipPoint: vi.fn() }
 })
 
 vi.mock('electron', () => ({
   desktopCapturer: { getSources: mock.getSources },
-  screen: { getDisplayNearestPoint: mock.getDisplayNearestPoint },
+  // Read only on a macOS host.
+  systemPreferences: { getMediaAccessStatus: () => 'granted' },
+  screen: {
+    getDisplayNearestPoint: mock.getDisplayNearestPoint,
+    screenToDipPoint: mock.screenToDipPoint,
+  },
 }))
 
 vi.mock('electron-overlay-window', () => ({
@@ -31,10 +36,9 @@ vi.mock('electron-overlay-window', () => ({
 
 import type { CaptureOptions } from '../types'
 import { captureElectronGame } from './electron-capture'
-import { identityScreenDip } from './screen-dip'
 
-const captureGameWindowResult = () => captureElectronGame(undefined, identityScreenDip)
-const captureGameWindow = async (opts?: CaptureOptions) => (await captureElectronGame(opts, identityScreenDip)).frame
+const captureGameWindowResult = captureElectronGame
+const captureGameWindow = async (opts?: CaptureOptions) => (await captureElectronGame(opts)).frame
 
 /** A screen source whose thumbnail is `w`x`h` of opaque BGRA. */
 function source(w: number, h: number, displayId = '1'): unknown {
@@ -57,6 +61,7 @@ beforeEach(() => {
     size: { width: 192, height: 108 },
     bounds: { x: 0, y: 0, width: 192, height: 108 },
   })
+  mock.screenToDipPoint.mockImplementation((p: { x: number; y: number }) => p)
   mock.getSources.mockResolvedValue([source(192, 108)])
 })
 

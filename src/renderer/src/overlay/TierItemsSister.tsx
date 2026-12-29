@@ -4,6 +4,7 @@ import { ItemRowContent } from '../shared/ItemRowContent'
 import { SisterShell } from './SisterShell'
 import { SisterRow } from './SisterRow'
 import type { ItemRarity } from '@shared/types'
+import { m } from '@shared/paraglide/messages.js'
 
 type PriceMap = Record<string, { chaosValue: number; divineValue?: number } | null>
 
@@ -23,13 +24,13 @@ interface TierItemsSisterProps {
    *  unique for each base rather than a generic base price. */
   uniqueTier?: boolean
   /** Positioning + slide-animation props are passed straight to SisterShell. */
-  left: number | string
-  top: number | string
-  width: number | string
+  left: number
+  top: number
+  width: number
   dragOffset?: { x: number; y: number }
   scale?: number
   scaleOrigin?: 'top left' | 'top right'
-  maxHeight?: number | string
+  maxHeight?: number
   /** Key the slide animation off the tier so switching tiers re-animates entry. */
   animKey?: string
   /** Fires immediately before lookupBaseType so the parent can flag the resulting
@@ -112,7 +113,7 @@ export const TierItemsSister = forwardRef<HTMLDivElement, TierItemsSisterProps>(
                 onDrillDown?.()
                 window.api.lookupBaseType(name, itemClass, synthRarity)
               }}
-              title={isCurrent ? name : `Switch to ${name}`}
+              title={isCurrent ? name : m.overlay_switch_to({ name })}
             >
               <ItemRowContent name={name} iconUrl={iconUrl} price={price} nameColor={titleColor} />
             </SisterRow>

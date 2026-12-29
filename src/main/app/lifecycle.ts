@@ -10,7 +10,6 @@
 import { type BrowserWindow, powerMonitor } from 'electron'
 import type Store from 'electron-store'
 import type { AppSettings } from '@shared/types'
-import { onWaylandGameFocusChange } from '@scalpel/platform'
 import { refreshPrices, invalidatePriceCache } from '../trade/prices'
 import { onRateLimitUpdate } from '../trade/trade'
 import { startOnlineSync } from '../online-sync'
@@ -21,6 +20,8 @@ import { resumeHotkeysForFocusReturn, suspendHotkeysForFocusAway } from '../hotk
 import { hideAllOnPoeBlur, restoreAllOnPoeFocus, isAnyScalpelWindowFocused } from '../windowing'
 import { refreshManifest } from '../manifest'
 import { getProfileBackedSetting } from '../profiles/profile-settings'
+import { startTradeLink } from '../handlers/trade-link'
+import { showLiveNotifyCards } from '../live-notify'
 
 export interface LiveServicesDeps {
   store: Store<AppSettings>
@@ -34,6 +35,7 @@ export function startLiveServices(deps: LiveServicesDeps): void {
     () => {
       resumeHotkeysForFocusReturn()
       restoreAllOnPoeFocus()
+      showLiveNotifyCards()
     },
     () => {
       if (isAnyScalpelWindowFocused()) return
@@ -45,19 +47,6 @@ export function startLiveServices(deps: LiveServicesDeps): void {
   // Boot disarmed until PoE actually gains focus. Uses the idempotent focus
   // gate (not the recorder refcount) so it pairs with resumeHotkeysForFocusReturn.
   suspendHotkeysForFocusAway()
-
-  // Native Wayland: no electron-overlay-window focus events, so drive the same
-  // focus gate from the compositor's activated toplevel (zwlr foreign-toplevel).
-  onWaylandGameFocusChange((focus) => {
-    if (focus?.game) {
-      resumeHotkeysForFocusReturn()
-      restoreAllOnPoeFocus()
-      return
-    }
-    if (isAnyScalpelWindowFocused()) return
-    suspendHotkeysForFocusAway()
-    hideAllOnPoeBlur()
-  })
 
   refreshManifest().catch(() => {})
 
@@ -90,6 +79,9 @@ export function startLiveServices(deps: LiveServicesDeps): void {
     if (aw) wins.push(aw)
     return wins
   })
+
+  // Here, not in the handler: second instances register handlers too but never get this far.
+  startTradeLink(store)
 
   // Broadcast rate limit state to overlay
   onRateLimitUpdate((state) => {

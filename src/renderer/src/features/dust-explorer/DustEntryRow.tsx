@@ -7,6 +7,7 @@ import type { DustEntry } from './types'
 import { COL_PRICE, COL_DUST, COL_DPC, COL_DPCS } from './constants'
 import { formatDust, formatRatio } from './utils'
 import { zebraRowBg } from '../../shared/utils'
+import { m } from '@shared/paraglide/messages.js'
 
 interface DustEntryRowProps {
   entry: DustEntry
@@ -33,10 +34,7 @@ export function DustEntryRow({
     window.api.lookupBaseType(entry.baseType, classMap[entry.baseType] || '', 'Unique', entry.name)
   }
   const openPriceCheck = (): void => {
-    // Routes through main's runPriceCheck so it fires 'price-check-open', which
-    // arms the priceCheckPending flag in App. That flag then suppresses the
-    // 'item' view-switch in onOverlayData. The actual setView('pricecheck')
-    // happens via onPriceCheckItem -- the IPC just guards against the race.
+    // Routes through main's runPriceCheck, which opens the price checker.
     window.api.sisterOpenPriceCheck({ name: entry.name, baseType: entry.baseType, category: 'unique' })
   }
   return (
@@ -54,7 +52,7 @@ export function DustEntryRow({
       {/* Filter visibility status icon */}
       {visibility && (
         <span
-          title={visibility === 'Show' ? 'Shown by your filter' : 'Hidden by your filter'}
+          title={visibility === 'Show' ? m.dust_shown_by_filter() : m.dust_hidden_by_filter()}
           className="shrink-0 flex items-center"
           style={{
             color: visibility === 'Show' ? 'var(--text-dim)' : 'var(--hide-color)',
@@ -87,7 +85,7 @@ export function DustEntryRow({
           openPriceCheck()
           onPriceCheckItem?.()
         }}
-        title={`Price check ${entry.name}`}
+        title={m.dust_price_check_title({ name: entry.name })}
         className="inline-flex items-center justify-center rounded bg-white/[0.06] hover:bg-white/[0.12] h-[20px] px-[6px] text-[10px] shrink-0 cursor-pointer box-border"
       >
         <Buy size={12} theme="outline" fill="currentColor" />

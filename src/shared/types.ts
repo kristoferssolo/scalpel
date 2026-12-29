@@ -15,6 +15,7 @@ export type {
   AdaptiveMode,
   AffixesPrechecked,
   TimelessSearch,
+  ModHighlight,
 } from './contracts/core'
 
 export type {
@@ -32,9 +33,11 @@ export type {
   EvaluatedCondition,
   MatchResult,
   RemovalPreview,
+  StackHideRange,
   TierSibling,
   TierGroup,
   StackSizeBreakpoint,
+  ItemView,
   OverlayData,
   SearchableItem,
   HideableTabKey,
@@ -53,6 +56,8 @@ export type { PoeProfile, PoeProfileSummary, ProfileSettingKey, ProfileSettingVa
 export type { LegacyAppSettings, AppSettings, RuntimeSettings } from './contracts/settings'
 
 export type { InstallManifest, Manifest, AuthResult } from './contracts/updates'
+
+export type { TradeActionResult } from './contracts/trade-actions'
 
 export type { HistoryEntry, FilterChange, FilterVersion } from './contracts/history'
 

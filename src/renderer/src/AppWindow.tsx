@@ -34,7 +34,7 @@ import {
 } from './app-window/steps'
 import { AppSettingsWrapper } from './app-window/AppSettingsWrapper'
 import { AppUpdateBanner } from './app-window/AppUpdateBanner'
-import { PlatformBanners } from './shared/platform-banners'
+import { LinuxDisclaimerBanner } from './components/LinuxDisclaimerBanner'
 import { GameSwitchModal } from './components/GameSwitchModal'
 import { PoeVersionProvider } from './shared/poe-version-context'
 
@@ -219,7 +219,7 @@ export function AppWindow(): JSX.Element {
   }
 
   return (
-    <div className="w-screen h-screen bg-bg-solid flex flex-col overflow-hidden">
+    <div className="readable-ui w-screen h-screen bg-bg-solid flex flex-col overflow-hidden">
       {gameSwitchTarget !== null && (
         <GameSwitchModal
           target={gameSwitchTarget}
@@ -234,7 +234,7 @@ export function AppWindow(): JSX.Element {
         />
       )}
       {settings && <AppUpdateBanner platform={settings.platform} />}
-      <PlatformBanners enabled={settings.platformSettingsAvailable ?? false} />
+      <LinuxDisclaimerBanner platform={settings?.platform} />
       <div
         ref={scrollRef}
         className="flex-1 overflow-y-auto overflow-x-hidden flex justify-center"

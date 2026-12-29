@@ -5,13 +5,13 @@ import { HistoryPanel } from '@renderer/components/HistoryPanel'
 import { HotkeyField } from '@renderer/components/primitives/HotkeyField'
 import { SettingToggleBox } from '@renderer/components/primitives/SettingToggleBox'
 import { m } from '@shared/paraglide/messages.js'
+import { isMac } from '@renderer/shared/is-mac'
 
 interface Props {
   settings: RuntimeSettings
   update: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void
   updateProfile: <K extends 'filterPath' | 'filterDir'>(key: K, value: ProfileSettingValue<K>) => Promise<void>
   isOverlay: boolean
-  onOnlineFilterUpdated?: (name: string) => void
   onOnlineImport?: (name: string) => void
   onSettingsChange: (s: RuntimeSettings) => void
   tryHotkey: (hotkey: string, slot: { kind: 'filter' }) => boolean
@@ -23,7 +23,6 @@ export function FilterTab({
   update,
   updateProfile: _updateProfile,
   isOverlay,
-  onOnlineFilterUpdated,
   onOnlineImport,
   onSettingsChange,
   tryHotkey,
@@ -49,7 +48,6 @@ export function FilterTab({
               settings={settings}
               onSettingsChange={onSettingsChange}
               autoSwitchInGame={true}
-              onOnlineFilterUpdated={onOnlineFilterUpdated}
               onOnlineImport={onOnlineImport}
               mode={undefined}
             />
@@ -71,13 +69,13 @@ export function FilterTab({
             settings={settings}
             onSettingsChange={onSettingsChange}
             autoSwitchInGame={isOverlay || undefined}
-            onOnlineFilterUpdated={onOnlineFilterUpdated}
             onOnlineImport={onOnlineImport}
           />
         </div>
         {isOverlay && !filterPath && (
           <p className="text-[11px] text-text-dim mt-1">
-            {m.settings_filter_folder_typically()} <code>{features.filterFolderHint}</code>
+            {m.settings_filter_folder_typically()}{' '}
+            <code>{isMac() ? features.macFilterFolderHint : features.filterFolderHint}</code>
           </p>
         )}
       </section>

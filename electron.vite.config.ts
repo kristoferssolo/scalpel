@@ -2,6 +2,7 @@ import { resolve } from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import pkg from './package.json'
+import { paraglideReload } from './scripts/paraglide-reload'
 
 const resolveAlias = {
   '@shared': resolve(__dirname, 'src/shared'),
@@ -10,7 +11,6 @@ const resolveAlias = {
   // Package-internal alias: compositor dirs use it to make the shared layer
   // they import obvious. Public consumers still import @scalpel/platform.
   '@platform': resolve(__dirname, 'packages/platform/src'),
-  '@scalpel/platform/settings': resolve(__dirname, 'packages/platform/src/common/platform-settings.ts'),
 }
 
 export default defineConfig({
@@ -38,7 +38,10 @@ export default defineConfig({
   },
   renderer: {
     resolve: { alias: resolveAlias },
-    plugins: [react()],
+    plugins: [react(), paraglideReload(resolve(__dirname, 'src/shared'))],
+    // The renderer server also serves transparent, click-through game windows.
+    // Keep hot reload and console errors without a full-screen panel over PoE.
+    server: { hmr: { overlay: false } },
     define: {
       __APP_VERSION__: JSON.stringify(pkg.version),
     },
@@ -53,6 +56,7 @@ export default defineConfig({
           whiteboard: resolve(__dirname, 'src/renderer/whiteboard.html'),
           regexRemote: resolve(__dirname, 'src/renderer/regex-remote.html'),
           pinnedZone: resolve(__dirname, 'src/renderer/pinned-zone.html'),
+          liveNotify: resolve(__dirname, 'src/renderer/live-notify.html'),
           pluginOverlay: resolve(__dirname, 'src/renderer/plugin-overlay.html'),
           pluginAnnotationOverlay: resolve(__dirname, 'src/renderer/plugin-annotation-overlay.html'),
           radialMenu: resolve(__dirname, 'src/renderer/radial-menu.html'),

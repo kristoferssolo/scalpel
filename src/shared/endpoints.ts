@@ -3,15 +3,14 @@
 /** Path of Exile website (login, trade search pages) */
 export const POE_WEBSITE = 'https://www.pathofexile.com'
 
-/** Version-aware trade URLs. PoE2 uses the /trade2 path prefix for both API and
- *  browser, but only the browser URLs take a `poe2/` realm segment between
- *  search/exchange and the league -- API paths omit it. This matches Exiled
- *  Exchange 2's wiring, cross-checked against live requests from the PoE2 trade
- *  site. /fetch, /data/stats, and /data/leagues differ only in the prefix. */
+/** PoE2 browser trade pages use pathofexile2.com, while API calls stay on
+ *  the legacy /api/trade2 endpoints to preserve the existing login flow. */
 export function getTradeUrls(version: 1 | 2): {
   search: (league: string) => string
   exchange: (league: string) => string
   fetch: (ids: string, queryId: string) => string
+  /** Travel to Hideout / Direct Whisper: POST a listing's token. */
+  whisper: string
   stats: string
   leagues: string
   webSearch: (league: string, queryId: string) => string
@@ -20,12 +19,13 @@ export function getTradeUrls(version: 1 | 2): {
   const prefix = version === 2 ? 'trade2' : 'trade'
   const webRealm = version === 2 ? 'poe2/' : ''
   const apiBase = `${POE_WEBSITE}/api/${prefix}`
-  const webBase = `${POE_WEBSITE}/${prefix}`
+  const webBase = version === 2 ? 'https://pathofexile2.com/trade' : `${POE_WEBSITE}/trade`
   const enc = encodeURIComponent
   return {
     search: (l) => `${apiBase}/search/${enc(l)}`,
     exchange: (l) => `${apiBase}/exchange/${enc(l)}`,
     fetch: (ids, qid) => `${apiBase}/fetch/${ids}?query=${qid}`,
+    whisper: `${apiBase}/whisper`,
     stats: `${apiBase}/data/stats`,
     leagues: `${apiBase}/data/leagues`,
     webSearch: (l, id) => `${webBase}/search/${webRealm}${enc(l)}/${id}`,
@@ -75,6 +75,16 @@ export const POE_NINJA_EXCHANGE_DETAILS: Record<1 | 2, string> = {
   1: 'https://poe.ninja/poe1/api/economy/exchange/current/details',
   2: 'https://poe.ninja/poe2/api/economy/exchange/current/details',
 }
+
+/** Scalpel's website (download, FAQ). Linked from the trade extension's "connect Scalpel" slot. */
+export const SCALPEL_SITE_URL = 'https://scalpel.fourth.party'
+
+/** Scalpel Trade browser extension on the Chrome Web Store (also installs in Edge). */
+export const SCALPEL_TRADE_STORE_URL =
+  'https://chromewebstore.google.com/detail/scalpel-trade/cmfpimncnhihbfadlhibckbkoalohhna'
+
+/** Scalpel Trade on Firefox Add-ons. No locale in the path: Mozilla redirects to the visitor's own. */
+export const SCALPEL_TRADE_FIREFOX_URL = 'https://addons.mozilla.org/firefox/addon/scalpel-trade/'
 
 /** Scalpel's GitHub repo home. Base for the release/issue URLs below and the
  *  Support Development link in Settings. */
@@ -174,3 +184,16 @@ export function pluginReleaseAssetUrl(repo: string, version: string, file: strin
  *  directly rather than through the main process. */
 export const WRAECLAST_CARDS_URL = 'https://wraeclast.cards'
 export const WRAECLAST_DROP_RATES_INDEX = `${WRAECLAST_CARDS_URL}/data/drop-rates/index.json`
+
+/** Scalpel Trade extension: remotely overridable DOM selector table + its hash manifest. */
+export const TRADE_SELECTORS_URL =
+  'https://raw.githubusercontent.com/scalpelpoe/scalpel/main/packages/trade-extension/data/selectors.json'
+export const TRADE_SELECTORS_MANIFEST_URL =
+  'https://raw.githubusercontent.com/scalpelpoe/scalpel/main/packages/trade-extension/data/selectors-manifest.json'
+
+/** Scalpel Trade extension: which stats each base and unique can have, one file per game, + its hash manifest. A daily
+ *  job puts them on a branch of their own (publish-mod-data.yml), so `main` doesn't have them. */
+export const MOD_POOLS_MANIFEST_URL =
+  'https://raw.githubusercontent.com/scalpelpoe/scalpel/mod-data/mod-pools-manifest.json'
+/** Append `mod-pools-poe1.json` / `mod-pools-poe2.json`. */
+export const MOD_POOLS_BASE_URL = 'https://raw.githubusercontent.com/scalpelpoe/scalpel/mod-data/'

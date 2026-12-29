@@ -1,13 +1,18 @@
 import type { AppSettings, ProfileSettingKey, ProfileSettingValue, RuntimeSettings } from '@shared/types'
+import { SCALPEL_TRADE_FIREFOX_URL, SCALPEL_TRADE_STORE_URL } from '@shared/endpoints'
 import { HotkeyField } from '../primitives/HotkeyField'
 import type { HotkeySlot } from '../primitives/hotkey-collisions'
 import { narrowScopeForCrossGameConflict } from '../primitives/hotkey-collisions'
 import { appMacroEffectiveScope, scopeAppliesTo } from '@shared/macro-scope'
+import { resetRegexRemotePositions } from '../../shared/platform/api/regex'
 import { usePoeVersion } from '../../shared/poe-version-context'
 import cheatSheetsArt from '../../assets/extra-features/cheat.png'
 import regexRemoteArt from '../../assets/extra-features/remote.png'
+import streamArt from '../../assets/extra-features/stream.png'
+import tradeArt from '../../assets/extra-features/trade.png'
 import whiteboardArt from '../../assets/extra-features/whiteboard.png'
 import pluginsArt from '../../assets/extra-features/Plugin.png'
+import { m } from '@shared/paraglide/messages.js'
 
 interface Props {
   settings: RuntimeSettings
@@ -48,7 +53,7 @@ export function ExtraFeaturesPanel({
   // game (mirrors MacrosTab's visibleAppMacros filter). -1 when none exists.
   const findMacroIndex = (action: AppMacroAction): number =>
     (settings.appMacros ?? []).findIndex(
-      (m) => m.action === action && scopeAppliesTo(appMacroEffectiveScope(m), currentGame),
+      (mac) => mac.action === action && scopeAppliesTo(appMacroEffectiveScope(mac), currentGame),
     )
 
   // Read the current hotkey for an app-macro feature.
@@ -71,15 +76,62 @@ export function ExtraFeaturesPanel({
   }
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-3">
       <div className="flex flex-col gap-1">
-        <h2 className="section-title">Additional Tools & Plugins</h2>
+        <h2 className="section-title">{m.extras_heading()}</h2>
       </div>
 
       <FeatureCard
+        icon={<img src={pluginsArt} alt="" className="w-full h-full object-cover rounded" />}
+        title={m.extras_plugins_title()}
+        blurb={m.extras_plugins_blurb()}
+        bgArt={pluginsArt}
+      >
+        <CardLink label={m.extras_plugins_link()} onClick={() => onOpenSettingsTab('plugins')} />
+      </FeatureCard>
+
+      <FeatureCard
+        icon={<img src={tradeArt} alt="" className="w-full h-full object-cover rounded" />}
+        title={m.extras_trade_title()}
+        blurb={m.extras_trade_blurb()}
+        bgArt={tradeArt}
+      >
+        <div className="flex flex-wrap justify-end">
+          <CardLink label={m.extras_trade_link()} onClick={() => window.api.openExternal(SCALPEL_TRADE_STORE_URL)} />
+          <CardLink
+            label={m.extras_trade_link_firefox()}
+            onClick={() => window.api.openExternal(SCALPEL_TRADE_FIREFOX_URL)}
+          />
+        </div>
+      </FeatureCard>
+
+      <FeatureCard
+        icon={<img src={streamArt} alt="" className="w-full h-full object-cover rounded" />}
+        title={m.extras_stream_title()}
+        blurb={m.extras_stream_blurb()}
+        bgArt={streamArt}
+      >
+        {/* The Stream settings tab only exists while Scalpel is on PoE2. */}
+        {currentGame === 2 ? (
+          <CardLink label={m.extras_stream_link()} onClick={() => onOpenSettingsTab('stream')} />
+        ) : (
+          <span className="text-[11px] text-text-dim self-end px-3 py-1.5">{m.extras_stream_poe2_only()}</span>
+        )}
+      </FeatureCard>
+
+      <FeatureCard
+        icon={<img src={whiteboardArt} alt="" className="w-full h-full object-cover rounded" />}
+        title={m.extras_whiteboard_title()}
+        blurb={m.extras_whiteboard_blurb()}
+        bgArt={whiteboardArt}
+      >
+        <HotkeyField value={macroHotkey('toggleWhiteboard')} onChange={(h) => setMacroHotkey('toggleWhiteboard', h)} />
+      </FeatureCard>
+
+      <FeatureCard
         icon={<img src={cheatSheetsArt} alt="" className="w-full h-full object-cover rounded" />}
-        title="Cheat Sheets"
-        blurb="Overlay level zone maps or your own reference images while you play."
+        title={m.extras_cheat_sheets_title()}
+        blurb={m.extras_cheat_sheets_blurb()}
         bgArt={cheatSheetsArt}
         bgArtOpacity={0.2}
         bgMaskImage="linear-gradient(to right, black 0%, black 33%, transparent 65%)"
@@ -91,58 +143,38 @@ export function ExtraFeaturesPanel({
             void updateProfile('cheatSheets', { ...cheatSheets, globalHotkey: hotkey })
           }}
         />
-        <CardLink label="Set up sheets in Settings" onClick={() => onOpenSettingsTab('cheatsheets')} />
+        <CardLink label={m.extras_cheat_sheets_link()} onClick={() => onOpenSettingsTab('cheatsheets')} />
       </FeatureCard>
 
       <FeatureCard
         icon={<img src={regexRemoteArt} alt="" className="w-full h-full object-cover rounded" />}
-        title="Regex Remote"
-        blurb="Pop a floating regex box next to a vendor or stash to copy your regex strings."
+        title={m.extras_regex_remote_title()}
+        blurb={m.extras_regex_remote_blurb()}
         bgArt={regexRemoteArt}
       >
         <HotkeyField
           value={macroHotkey('toggleRegexRemote')}
           onChange={(h) => setMacroHotkey('toggleRegexRemote', h)}
         />
-      </FeatureCard>
-
-      <FeatureCard
-        icon={<img src={whiteboardArt} alt="" className="w-full h-full object-cover rounded" />}
-        title="Whiteboard"
-        blurb="Measure skill radius, make notes, or just draw a pretty picture on top of the game."
-        bgArt={whiteboardArt}
-      >
-        <HotkeyField value={macroHotkey('toggleWhiteboard')} onChange={(h) => setMacroHotkey('toggleWhiteboard', h)} />
-      </FeatureCard>
-
-      <FeatureCard
-        icon={<img src={pluginsArt} alt="" className="w-full h-full object-cover rounded" />}
-        title="Plugins"
-        blurb="Install community add-ons that extend Scalpel with extra tools."
-        bgArt={pluginsArt}
-      >
-        <CardLink label="Browse & install in Settings" onClick={() => onOpenSettingsTab('plugins')} />
-      </FeatureCard>
-
-      <div className="bg-white/[0.04] rounded px-3 py-2 flex items-center justify-start gap-2">
-        <button onClick={onHideTab} className="text-[11px] text-text-dim px-3 py-1.5">
-          Hide this tab
+        <button
+          onClick={() => resetRegexRemotePositions()}
+          className="btn-ghost text-[11px] text-text-dim hover:text-text self-end px-3 py-1.5"
+        >
+          {m.extras_reset_pads()}
         </button>
-        <span className="text-[10px] text-text-dim opacity-70">You can re-enable this from Settings &gt; View.</span>
+      </FeatureCard>
+
+      <div className="bg-bg-card rounded px-3 py-2 flex items-center justify-start gap-2">
+        <button onClick={onHideTab} className="text-[11px] text-text-dim px-3 py-1.5">
+          {m.extras_hide_tab()}
+        </button>
+        <span className="text-[10px] text-text-dim opacity-70">{m.extras_hide_tab_hint()}</span>
       </div>
     </div>
   )
 }
 
-function FeatureCard({
-  icon,
-  title,
-  blurb,
-  bgArt,
-  bgArtOpacity = 0.34,
-  bgMaskImage = 'linear-gradient(to right, black 0%, black 33%, transparent 75%)',
-  children,
-}: {
+type FeatureCardProps = {
   icon: React.ReactNode
   title: string
   blurb: string
@@ -153,9 +185,19 @@ function FeatureCard({
   bgArtOpacity?: number
   bgMaskImage?: string
   children: React.ReactNode
-}): JSX.Element {
+}
+
+function FeatureCard({
+  icon,
+  title,
+  blurb,
+  bgArt,
+  bgArtOpacity = 0.34,
+  bgMaskImage = 'linear-gradient(to right, black 0%, black 33%, transparent 75%)',
+  children,
+}: FeatureCardProps): JSX.Element {
   return (
-    <div data-feature-card className="relative overflow-hidden bg-white/[0.04] rounded p-3 flex flex-col gap-2.5">
+    <div data-feature-card className="relative overflow-hidden bg-bg-card rounded p-3 flex flex-col gap-2.5">
       {bgArt && (
         <img
           src={bgArt}
@@ -186,7 +228,7 @@ function FeatureCard({
 
 function CardLink({ label, onClick }: { label: string; onClick: () => void }): JSX.Element {
   return (
-    <button onClick={onClick} className="text-[11px] text-accent self-start px-3 py-1.5">
+    <button onClick={onClick} className="text-[11px] text-accent self-end px-3 py-1.5">
       {label}
     </button>
   )

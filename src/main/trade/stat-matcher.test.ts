@@ -1397,6 +1397,66 @@ describe('matchItemMods', () => {
       expect(quantityChip.enabled).toBe(false)
     })
 
+    // A rare boss invitation prints the same Atlas Drops / Item Rarity block as a map
+    // and trade indexes it on map_bonus / map_iir (live-probed on Covens), so it
+    // prices on those chips, with its monster mods default-off like a map's.
+    it('prices a rare boss invitation on Atlas Drops and Rarity', async () => {
+      const { parseItemText } = await import('./clipboard')
+      _setStatEntriesForTests([
+        { id: 'explicit.stat_1890519597', text: '#% increased Monster Damage', type: 'explicit' },
+      ])
+      const item = parseItemText(`Item Class: Misc Map Items
+Rarity: Rare
+Transcendental Instigation
+Incandescent Invitation
+--------
+Atlas Drops: +96% (augmented)
+Item Rarity: +56% (augmented)
+--------
+Item Level: 83
+--------
+{ Prefix Modifier "Savage" (Tier: 1) — Damage }
+25(22-25)% increased Monster Damage
+{ Prefix Modifier "Overlord's" (Tier: 1) — Attack, Caster, Speed }
+Unique Boss deals 25% increased Damage
+Unique Boss has 30% increased Attack and Cast Speed
+{ Prefix Modifier "Splitting" (Tier: 1) }
+Monsters fire 2 additional Projectiles
+{ Suffix Modifier "of Exposure" (Tier: 1) — Elemental, Resistance }
+Players have -12(-12--9)% to all maximum Resistances
+{ Suffix Modifier "of Vulnerability" (Tier: 1) — Caster, Curse }
+Players are Cursed with Vulnerability
+{ Suffix Modifier "of Insulation" (Tier: 1) — Elemental, Fire, Cold, Lightning, Ailment }
+Monsters have 70% chance to Avoid Elemental Ailments
+--------
+Open portals to Absence of Patience and Wisdom by using this item in a personal Map Device.
+--------
+Corrupted`)
+      expect(item).not.toBeNull()
+      const filters = matchItemMods(item!.explicits, item!.implicits, undefined, item!, item!.advancedMods)
+
+      expect(filters.find((f) => f.id === 'map.map_bonus')).toMatchObject({
+        text: 'Atlas Drops: +96%',
+        value: 96,
+        min: 86, // floor(96 * 0.9)
+        enabled: true,
+        type: 'map',
+      })
+      expect(filters.find((f) => f.id === 'map.map_iir')).toMatchObject({
+        text: 'Rarity: +56%',
+        value: 56,
+        enabled: true,
+      })
+      // 3 prefixes + 3 suffixes is a full invitation roll, so the chip defaults on.
+      expect(filters.find((f) => f.id === 'pseudo.pseudo_number_of_affix_mods')).toMatchObject({
+        value: 6,
+        min: 6,
+        enabled: true,
+      })
+      expect(filters.find((f) => f.id === 'misc.corrupted')).toMatchObject({ chipState: 'yes' })
+      expect(filters.find((f) => f.id === 'explicit.stat_1890519597')).toMatchObject({ value: 25, enabled: false })
+    })
+
     it('generates map reward chip', () => {
       const filters = matchItemMods(
         [],
@@ -2004,6 +2064,16 @@ describe('matchItemMods', () => {
       )
       const areaLevel = filters.find((f) => f.id === 'misc.area_level')
       expect(areaLevel).toBeUndefined()
+    })
+
+    it('does not generate area level chip for PoE2 waystones (1.0 popups show monster level)', () => {
+      const filters = matchItemMods(
+        [],
+        [],
+        undefined,
+        makeItemInfo({ itemClass: 'Waystones', sockets: '', mapTier: 15, monsterLevel: 79 }),
+      )
+      expect(filters.find((f) => f.id === 'misc.area_level')).toBeUndefined()
     })
 
     it('does not generate area level chip for forbidden tomes (sanctum research)', () => {
@@ -2895,6 +2965,24 @@ describe('matchItemMods', () => {
       expect(chip?.min).toBe(-22) // ceil(-20 * 1.1): widened toward more-negative
     })
 
+    // Trade only has the "faster" wording, so a slower roll is stored negative. Slower is
+    // the good direction: the fog and the Breach both stay open longer.
+    it.each([
+      ['Delirium Fog in Map dissipates 25% slower', 'Delirium Fog in Area dissipates #% faster', '3350944114'],
+      ['Breaches in Map open and close 25% slower', 'Breaches open and close #% faster', '2504358770'],
+    ])('searches "%s" as at least that much slower', (line, statText, id) => {
+      _setStatEntriesForTests([{ id: `explicit.stat_${id}`, text: statText, type: 'explicit' }])
+      const search = (mod: string) =>
+        matchItemMods(
+          [mod],
+          [],
+          undefined,
+          makeItemInfo({ rarity: 'Rare', itemClass: 'Tablet', baseType: 'Delirium Tablet' }),
+        ).find((f) => f.id === `explicit.stat_${id}`)
+      expect(search(line)).toMatchObject({ value: -25, min: null, max: -25 })
+      expect(search(line.replace('slower', 'faster'))).toMatchObject({ value: 25, max: null })
+    })
+
     it('does not run the tablet map for non-tablet items', () => {
       _setStatEntriesForTests([])
       const filters = matchItemMods(
@@ -2904,6 +2992,28 @@ describe('matchItemMods', () => {
         makeItemInfo({ rarity: 'Magic', itemClass: 'Rings' }),
       )
       expect(filters.find((f) => f.id === 'explicit.stat_2777224821')).toBeUndefined()
+    })
+
+    // The trade stat text hard-codes the count of the reference roll ("1 Vaal Relic")
+    // where every other count mod carries a "#", but these roll 1-2 and the clipboard
+    // prints the real count with a plural noun. min 2 is honoured by the live search.
+    it.each([
+      ['Expeditions contain 1 Vaal Relic in Map', 'Expeditions contain 2 Vaal Relics in Map'],
+      [
+        'Expeditions contain 1 Additional Verisium Sentry in Map',
+        'Expeditions contain 2 Additional Verisium Sentries in Map',
+      ],
+    ])('matches a 2-roll against the hard-coded count in "%s"', (statText, clipboard) => {
+      _setStatEntriesForTests([{ id: 'explicit.stat_1', text: statText, type: 'explicit' }])
+      const search = (line: string) =>
+        matchItemMods(
+          [line],
+          [],
+          undefined,
+          makeItemInfo({ rarity: 'Rare', itemClass: 'Tablet', baseType: 'Expedition Tablet' }),
+        ).find((f) => f.id === 'explicit.stat_1')
+      expect(search(clipboard)).toMatchObject({ value: 2, min: 2, max: null, enabled: true })
+      expect(search(statText)).toMatchObject({ enabled: true })
     })
 
     // The tablet's defining implicit is a two-line combined stat the trade API
@@ -7596,5 +7706,317 @@ describe('mod source badge (#565)', () => {
     ]
     const filters = matchItemMods([], ['Damage Penetrates 15% Elemental Resistances'], undefined, ring(), adv)
     expect(filters.find((f) => f.id === PEN.id)?.modSource).toBe('searing-exarch')
+  })
+})
+
+// ─── #699 PoE1 Viscera implicit twins ─────────────────────────────────────────
+
+describe('PoE1 Viscera implicit twins (#699)', () => {
+  // Catalog order puts the eldritch-helmet twin first; every Viscera listing
+  // (Greater Searing Exarch's Descry) indexes on the second.
+  const FORT_HELMET = { id: 'implicit.stat_335507772', text: '+# to maximum Fortification', type: 'implicit' }
+  const FORT_VISCERA = { id: 'implicit.stat_2094299742', text: '+# to maximum Fortification', type: 'implicit' }
+
+  let prevVersion: ReturnType<typeof getPoeVersion>
+  beforeEach(() => {
+    prevVersion = getPoeVersion()
+    setPoeVersion(1)
+    _setStatEntriesForTests([FORT_HELMET, FORT_VISCERA])
+  })
+  afterEach(() => {
+    _setStatEntriesForTests([])
+    setPoeVersion(prevVersion)
+  })
+
+  it('searches a Viscera Fortification roll on the twin Viscera index on', () => {
+    const filters = matchItemMods(
+      [],
+      ['+5 to maximum Fortification'],
+      undefined,
+      makeItemInfo({ rarity: 'Normal', itemClass: 'Viscera', baseType: "Searing Exarch's Descry" }),
+    )
+    const row = filters.find((f) => f.type === 'implicit')
+    expect(row?.id).toBe(FORT_VISCERA.id)
+    expect(row?.min).toBe(5)
+  })
+
+  it('leaves the same text on a helmet on the catalog-first twin', () => {
+    const filters = matchItemMods(
+      [],
+      ['+3 to maximum Fortification'],
+      undefined,
+      makeItemInfo({ itemClass: 'Helmets', baseType: 'Atonement Mask' }),
+    )
+    expect(filters.find((f) => f.type === 'implicit')?.id).toBe(FORT_HELMET.id)
+  })
+
+  // Inside Viscera the unique Coven Queen's Crown indexes on one twin and every
+  // regular part on the other; catalog order favours a different side per text.
+  describe("Coven Queen's Crown vs regular parts", () => {
+    const LIFE_REGULAR = { id: 'implicit.stat_1214601201', text: '#% more Maximum Life', type: 'implicit' }
+    const LIFE_CROWN = { id: 'implicit.stat_137377270', text: '#% more Maximum Life', type: 'implicit' }
+    const LIGHTNING_CROWN = {
+      id: 'implicit.stat_440826461',
+      text: '#% more Maximum Lightning Damage',
+      type: 'implicit',
+    }
+    const LIGHTNING_REGULAR = {
+      id: 'implicit.stat_261712318',
+      text: '#% more Maximum Lightning Damage',
+      type: 'implicit',
+    }
+
+    beforeEach(() => {
+      _setStatEntriesForTests([LIFE_REGULAR, LIFE_CROWN, LIGHTNING_CROWN, LIGHTNING_REGULAR])
+    })
+
+    const implicitIds = (baseType: string) =>
+      matchItemMods(
+        [],
+        ['10% more Maximum Life', '10% more Maximum Lightning Damage'],
+        undefined,
+        makeItemInfo({ rarity: 'Normal', itemClass: 'Viscera', baseType }),
+      )
+        .filter((f) => f.type === 'implicit')
+        .map((f) => f.id)
+
+    it('routes the unique to its own twins', () => {
+      expect(implicitIds("Coven Queen's Crown")).toEqual([LIFE_CROWN.id, LIGHTNING_CROWN.id])
+    })
+
+    it('routes a regular part to the other twins', () => {
+      expect(implicitIds("Warden's Arm")).toEqual([LIFE_REGULAR.id, LIGHTNING_REGULAR.id])
+    })
+  })
+})
+
+// ─── PoE2 1.0 "more Spell Damage" twins ──────────────────────────────────────
+
+describe('PoE2 "more Spell Damage" twins', () => {
+  // Three byte-identical texts, one per weapon family. Live catalog order.
+  const WAND = { id: 'explicit.stat_586295982', text: '#% more Spell Damage', type: 'explicit' }
+  const FOCUS = { id: 'explicit.stat_3217704906', text: '#% more Spell Damage', type: 'explicit' }
+  const STAFF = { id: 'explicit.stat_2886964002', text: '#% more Spell Damage', type: 'explicit' }
+
+  let prevVersion: ReturnType<typeof getPoeVersion>
+  beforeEach(() => {
+    prevVersion = getPoeVersion()
+    setPoeVersion(2)
+    _setStatEntriesForTests([WAND, FOCUS, STAFF])
+  })
+  afterEach(() => {
+    _setStatEntriesForTests([])
+    setPoeVersion(prevVersion)
+  })
+
+  const spellRow = (itemClass: string, baseType: string, mod = '55% more Spell Damage') =>
+    matchItemMods([mod], [], undefined, makeItemInfo({ itemClass, baseType })).find(
+      (f) => f.text === '55% more Spell Damage',
+    )
+
+  it.each([
+    ['Staves', 'Chiming Staff', STAFF.id],
+    ['Foci', 'Twig Focus', FOCUS.id],
+    ['Wands', 'Bone Wand', WAND.id],
+  ])('searches %s on the twin that class indexes on', (itemClass, baseType, id) => {
+    const row = spellRow(itemClass, baseType)
+    expect(row?.id).toBe(id)
+    expect(row?.value).toBe(55)
+  })
+
+  it('does not depend on catalog order', () => {
+    _setStatEntriesForTests([STAFF, FOCUS, WAND])
+    expect(spellRow('Wands', 'Bone Wand')?.id).toBe(WAND.id)
+  })
+
+  it('keeps Dusk Vigil on the wand twin, unlike every other staff', () => {
+    const idFor = (name: string, baseType: string) =>
+      matchItemMods(
+        ['55% more Spell Damage'],
+        [],
+        undefined,
+        makeItemInfo({ rarity: 'Unique', itemClass: 'Staves', name, baseType }),
+      ).find((f) => f.text === '55% more Spell Damage')?.id
+    expect(idFor('Dusk Vigil', 'Ashen Staff')).toBe(WAND.id)
+    expect(idFor('Sire of Shards', 'Chiming Staff')).toBe(STAFF.id)
+  })
+
+  it('carries the staff twin into both rows of a fractured roll', () => {
+    const ids = matchItemMods(
+      ['55% more Spell Damage (fractured)'],
+      [],
+      undefined,
+      makeItemInfo({ itemClass: 'Staves', baseType: 'Chiming Staff' }),
+    )
+      .filter((f) => f.text.startsWith('55% more Spell Damage'))
+      .map((f) => f.id)
+    expect(ids).toEqual(['fractured.stat_2886964002', STAFF.id])
+  })
+})
+
+describe('PoE2 1.0 identical-text twins', () => {
+  const CRIT_GLOBAL = { id: 'explicit.stat_587431675', text: '#% increased Critical Hit Chance', type: 'explicit' }
+  const CRIT_WEAPON = { id: 'explicit.stat_2375316951', text: '#% increased Critical Hit Chance', type: 'explicit' }
+  const FIRE_STAFF = { id: 'explicit.stat_2819922232', text: '#% more Spell Fire Damage', type: 'explicit' }
+  const FIRE_WAND = { id: 'explicit.stat_1727490735', text: '#% more Spell Fire Damage', type: 'explicit' }
+  const AVATAR_OPTION = { id: 'explicit.stat_3831171903|4', text: 'Avatar of Fire', type: 'explicit' }
+  const AVATAR = { id: 'explicit.stat_346029096', text: 'Avatar of Fire', type: 'explicit' }
+
+  let prevVersion: ReturnType<typeof getPoeVersion>
+  beforeEach(() => {
+    prevVersion = getPoeVersion()
+    setPoeVersion(2)
+    _setStatEntriesForTests([CRIT_GLOBAL, CRIT_WEAPON, FIRE_STAFF, FIRE_WAND, AVATAR_OPTION, AVATAR])
+  })
+  afterEach(() => {
+    _setStatEntriesForTests([])
+    setPoeVersion(prevVersion)
+  })
+
+  const idOf = (mod: string, itemClass: string) =>
+    matchItemMods([mod], [], undefined, makeItemInfo({ itemClass })).find((f) => f.text === mod)?.id
+
+  it.each([
+    ['Spears', CRIT_WEAPON.id],
+    ['Traps', CRIT_WEAPON.id],
+    ['Amulets', CRIT_GLOBAL.id],
+    ['Helmets', CRIT_GLOBAL.id],
+  ])('searches crit chance on %s by the id that class carries', (itemClass, id) => {
+    expect(idOf('20% increased Critical Hit Chance', itemClass)).toBe(id)
+  })
+
+  it.each([
+    ['Wands', FIRE_WAND.id],
+    ['Staves', FIRE_STAFF.id],
+  ])('searches more Spell Fire Damage on %s by the id that class carries', (itemClass, id) => {
+    expect(idOf('20% more Spell Fire Damage', itemClass)).toBe(id)
+  })
+
+  it('searches a keystone on the plain id, not the dead option id', () => {
+    expect(idOf('Avatar of Fire', 'Body Armours')).toBe(AVATAR.id)
+  })
+
+  it('leaves the shared crit id alone on a PoE1 weapon', () => {
+    setPoeVersion(1)
+    _setStatEntriesForTests([{ ...CRIT_GLOBAL, text: '#% increased Global Critical Strike Chance' }])
+    expect(idOf('20% increased Global Critical Strike Chance', 'Daggers')).toBe(CRIT_GLOBAL.id)
+  })
+})
+
+describe('"slower" against a "faster" stat', () => {
+  // Inquisitor's Claw prints "expires 19% slower"; trade only has "#% faster".
+  it('matches the faster stat with a negated value', () => {
+    _setStatEntriesForTests([
+      { id: 'implicit.stat_1625982517', text: 'Withered you Inflict expires #% faster', type: 'implicit' },
+    ])
+    const result = matchModToStat('Withered you Inflict expires 19% slower', false, 'implicit')
+    expect(result?.statId).toBe('implicit.stat_1625982517')
+    expect(result?.value).toBe(-19)
+    _setStatEntriesForTests([])
+  })
+})
+
+describe('PoE2 attribute and total resistance pseudos (end to end)', () => {
+  const TOTAL_ATTRS = 'pseudo.pseudo_total_attributes'
+  const TOTAL_STR = 'pseudo.pseudo_total_strength'
+  const TOTAL_DEX = 'pseudo.pseudo_total_dexterity'
+  const TOTAL_INT = 'pseudo.pseudo_total_intelligence'
+  const TOTAL_RES = 'pseudo.pseudo_total_resistance'
+  const ENTRIES = [
+    { id: 'implicit.stat_dex', text: '+# to Dexterity', type: 'implicit' },
+    { id: 'explicit.stat_str', text: '+# to Strength', type: 'explicit' },
+    { id: 'explicit.stat_dex', text: '+# to Dexterity', type: 'explicit' },
+    { id: 'explicit.stat_int', text: '+# to Intelligence', type: 'explicit' },
+    { id: 'explicit.stat_str_dex', text: '+# to Strength and Dexterity', type: 'explicit' },
+    { id: 'explicit.stat_all_attrs', text: '+# to all Attributes', type: 'explicit' },
+    { id: 'explicit.stat_fire_res', text: '+#% to Fire Resistance', type: 'explicit' },
+    { id: 'explicit.stat_all_ele_res', text: '+#% to all Elemental Resistances', type: 'explicit' },
+    { id: 'explicit.stat_chaos_res', text: '+#% to Chaos Resistance', type: 'explicit' },
+    { id: 'explicit.stat_life', text: '+# to maximum Life', type: 'explicit' },
+    { id: 'explicit.stat_mana', text: '+# to maximum Mana', type: 'explicit' },
+  ]
+
+  function poe2Filters(explicits: string[], implicits: string[] = [], itemClass = 'Amulets') {
+    _setStatEntriesForTests(ENTRIES)
+    return matchItemMods(explicits, implicits, undefined, makeItemInfo({ rarity: 'Rare', itemClass }))
+  }
+
+  let prevVersion: 1 | 2
+  beforeEach(() => {
+    prevVersion = getPoeVersion()
+    setPoeVersion(2)
+  })
+  afterEach(() => setPoeVersion(prevVersion))
+
+  it('sums attributes the way trade2 does: all Attributes counts three times', () => {
+    const filters = poe2Filters(['+15 to all Attributes', '+20 to Strength'], ['+12 to Dexterity'])
+    const total = filters.find((f) => f.id === TOTAL_ATTRS)
+    expect(total?.value).toBe(12 + 3 * 15 + 20)
+    expect(total?.type).toBe('pseudo')
+    expect(total?.enabled).toBe(false)
+    // Each attribute total is on, like Total Elemental Resistance.
+    expect(filters.find((f) => f.id === TOTAL_STR)).toMatchObject({ value: 35, enabled: true })
+    expect(filters.find((f) => f.id === TOTAL_DEX)).toMatchObject({ value: 27, enabled: true })
+    expect(filters.find((f) => f.id === TOTAL_INT)).toMatchObject({ value: 15, enabled: true })
+    // The explicit attribute rows stay listed but are replaced by the totals.
+    expect(filters.find((f) => f.id === 'explicit.stat_str')?.enabled).toBe(false)
+    expect(filters.find((f) => f.id === 'explicit.stat_all_attrs')?.enabled).toBe(false)
+    expect(filters.find((f) => f.id === 'implicit.stat_dex')).toBeDefined()
+  })
+
+  it('replaces a single attribute roll with its total, as one resistance roll is', () => {
+    const filters = poe2Filters(['+18 to Intelligence'])
+    expect(filters.find((f) => f.id === TOTAL_INT)).toMatchObject({ value: 18, enabled: true })
+    expect(filters.find((f) => f.id === 'explicit.stat_int')?.enabled).toBe(false)
+    expect(filters.find((f) => f.id === TOTAL_ATTRS)).toMatchObject({ value: 18, enabled: false })
+  })
+
+  it('counts a hybrid toward both of its attributes', () => {
+    const filters = poe2Filters(['+10 to Strength and Dexterity', '+7 to Dexterity'])
+    expect(filters.find((f) => f.id === TOTAL_ATTRS)?.value).toBe(27)
+    expect(filters.find((f) => f.id === TOTAL_DEX)).toMatchObject({ value: 17, enabled: true })
+    expect(filters.find((f) => f.id === TOTAL_STR)).toMatchObject({ value: 10, enabled: true })
+    expect(filters.find((f) => f.id === 'explicit.stat_str_dex')?.enabled).toBe(false)
+    expect(filters.find((f) => f.id === 'explicit.stat_dex')?.enabled).toBe(false)
+  })
+
+  it('counts 2 Life per Strength and 2 Mana per Intelligence', () => {
+    const filters = poe2Filters([
+      '+30 to Strength',
+      '+20 to Intelligence',
+      '+10 to all Attributes',
+      '+60 to maximum Life',
+      '+50 to maximum Mana',
+    ])
+    expect(filters.find((f) => f.id === 'pseudo.pseudo_total_life')?.value).toBe(60 + 2 * (30 + 10))
+    expect(filters.find((f) => f.id === 'pseudo.pseudo_total_mana')?.value).toBe(50 + 2 * (20 + 10))
+  })
+
+  it('adds an unchecked Total Resistance when the item has elemental and chaos resistance', () => {
+    const filters = poe2Filters(['+5% to all Elemental Resistances', '+12% to Chaos Resistance'], [], 'Rings')
+    const total = filters.find((f) => f.id === TOTAL_RES)
+    expect(total?.value).toBe(27)
+    expect(total?.enabled).toBe(false)
+    expect(total?.weightFilters).toContainEqual({ id: 'explicit.stat_fire_res' })
+    expect(total?.weightFilters).toContainEqual({ id: 'explicit.stat_chaos_res' })
+    // The existing totals keep their defaults.
+    expect(filters.find((f) => f.id === 'pseudo.pseudo_total_elemental_resistance')?.enabled).toBe(true)
+    expect(filters.find((f) => f.id === 'pseudo.pseudo_total_chaos_resistance')?.enabled).toBe(true)
+  })
+
+  it('skips Total Resistance when only one kind of resistance is present', () => {
+    expect(poe2Filters(['+20% to Fire Resistance'], [], 'Rings').find((f) => f.id === TOTAL_RES)).toBeUndefined()
+    expect(poe2Filters(['+13% to Chaos Resistance'], [], 'Rings').find((f) => f.id === TOTAL_RES)).toBeUndefined()
+  })
+
+  it('stays PoE2-only', () => {
+    setPoeVersion(1)
+    const filters = poe2Filters(
+      ['+20% to Fire Resistance', '+13% to Chaos Resistance', '+18 to Intelligence'],
+      [],
+      'Rings',
+    )
+    expect(filters.find((f) => f.id === TOTAL_RES)).toBeUndefined()
+    expect(filters.find((f) => f.id === TOTAL_ATTRS)).toBeUndefined()
   })
 })

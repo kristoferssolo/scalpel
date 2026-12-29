@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useState } from 'react'
+import { CloseSmall, Refresh } from '@icon-park/react'
 import type { RegistryEntry, RegistrySnapshot } from '@shared/plugin-registry-types'
 import type { PluginManifest } from '../../../../../plugin-sdk/src/types'
-import type { AppSettings, RuntimeSettings } from '@shared/types'
+import type { AppSettings, GameVariant, RuntimeSettings } from '@shared/types'
 import type { HotkeySlot } from '@renderer/components/primitives/hotkey-collisions'
 import { Button } from '@renderer/components/primitives/Button'
+import { FilterChip } from '@renderer/components/primitives/FilterChip'
 import { SettingToggleBox } from '@renderer/components/primitives/SettingToggleBox'
 import { HotkeyRecorder } from '@renderer/components/primitives/HotkeyRecorder'
 import { pluginHotkeyBinding } from './plugin-hotkey-binding'
+import { gamesInQuery, searchPlugins } from './plugin-search'
 import { m } from '@shared/paraglide/messages.js'
 import { latestVersionFor } from '@renderer/plugins/plugin-update-check'
+import { usePoeVersion } from '@renderer/shared/poe-version-context'
 
 interface Props {
   onError: (msg: string, tone?: 'error' | 'warn') => void
@@ -122,7 +126,7 @@ function InstalledRow({
         <div className="min-w-0">
           <div className="flex items-center gap-x-2.5 flex-wrap leading-tight">
             <span className="text-[13.5px] font-semibold text-text truncate">{manifest.name}</span>
-            <span className="font-mono text-[10.5px] text-zinc-500">v{manifest.version}</span>
+            <span className="font-mono text-[10.5px] text-text-dim">v{manifest.version}</span>
           </div>
           <div className="text-[11.5px] text-text-dim mt-0.5 truncate">
             {m.settings_plg_by({ author: manifest.author })}
@@ -229,10 +233,10 @@ function BrowseRow({
           <div className="min-w-0">
             <div className="flex items-center gap-x-2.5 gap-y-0.5 flex-wrap leading-tight">
               <span className="text-[13.5px] font-semibold text-text">{entry.name}</span>
-              <span className="font-mono text-[10.5px] text-zinc-500">v{entry.latestVersion}</span>
+              <span className="font-mono text-[10.5px] text-text-dim">v{entry.latestVersion}</span>
               {shots.length > 0 && (
                 <span
-                  className="inline-flex items-center gap-1 font-mono text-[10.5px] text-zinc-500"
+                  className="inline-flex items-center gap-1 font-mono text-[10.5px] text-text-dim"
                   title={m.settings_plg_screenshots_count({ count: shots.length })}
                 >
                   <svg width="10" height="10" viewBox="0 0 16 16" aria-hidden="true">
@@ -268,7 +272,7 @@ function BrowseRow({
               aria-label={expanded ? m.common_collapse() : m.common_expand()}
               className={
                 'w-6 h-6 p-0 shrink-0 grid place-items-center rounded bg-transparent transition-colors hover:bg-white/[0.05] ' +
-                (expanded ? 'text-accent' : 'text-zinc-500 hover:text-text-dim')
+                (expanded ? 'text-accent' : 'text-text-dim hover:text-text')
               }
             >
               <svg
@@ -329,7 +333,7 @@ function BrowseRow({
                 {m.settings_plg_repo()}
               </a>
             )}
-            <span className="text-zinc-500 font-mono text-[10.5px]">
+            <span className="text-text-dim font-mono text-[10.5px]">
               {m.settings_plg_requires({ version: entry.scalpelMinVersion })}
             </span>
           </div>
@@ -346,6 +350,11 @@ export function PluginsSection({ onError, settings, update, tryHotkey }: Props):
   const [busyId, setBusyId] = useState<string | null>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [activeShot, setActiveShot] = useState(0)
+  const [query, setQuery] = useState('')
+  // Undefined until a chip is clicked, so the filter follows the active game; null is "no filter".
+  const [pickedGame, setPickedGame] = useState<GameVariant | null | undefined>(undefined)
+  const currentGame = usePoeVersion()
+  const gameFilter = pickedGame === undefined ? currentGame : pickedGame
   const [registeredHotkeys, setRegisteredHotkeys] = useState<
     Array<{ action: string; pluginId: string; label: string }>
   >([])
@@ -427,6 +436,8 @@ export function PluginsSection({ onError, settings, update, tryHotkey }: Props):
   }
 
   const browseEntries = (registry?.plugins ?? []).filter((e) => !isInstalled(e.id))
+  const visibleEntries = searchPlugins(browseEntries, query, gameFilter)
+  const queryGames = gamesInQuery(query)
 
   const toggleExpand = (id: string): void => {
     setExpandedId((cur) => (cur === id ? null : id))
@@ -444,7 +455,7 @@ export function PluginsSection({ onError, settings, update, tryHotkey }: Props):
           onChange={(val) => update('pluginAutoUpdate', val)}
         />
         {installed.length === 0 ? (
-          <div className="text-xs text-zinc-500">{m.settings_plg_none_installed()}</div>
+          <div className="text-xs text-text-dim">{m.settings_plg_none_installed()}</div>
         ) : (
           <div className="flex flex-col gap-1">
             {installed.map(({ manifest }) => {
@@ -475,21 +486,58 @@ export function PluginsSection({ onError, settings, update, tryHotkey }: Props):
       </section>
 
       <section className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <div className="settings-section-title mt-3">{m.settings_plg_browse()}</div>
-          <button onClick={() => void refreshRegistry()} className="text-[11px] text-text-dim hover:text-text">
-            {m.common_refresh()}
-          </button>
+        <div className="settings-section-title mt-3">{m.settings_plg_browse()}</div>
+        <div className="flex items-center gap-[6px]">
+          <div className="relative flex-1 min-w-0">
+            <input
+              type="text"
+              value={query}
+              placeholder={m.settings_plg_search_placeholder()}
+              aria-label={m.settings_plg_search_placeholder()}
+              onChange={(e) => setQuery(e.target.value)}
+              className="w-full text-[11px] bg-black/30 rounded px-2 py-[5px] border-none pr-6"
+            />
+            {query && (
+              <div
+                onClick={() => setQuery('')}
+                className="absolute right-1 top-1/2 -translate-y-1/2 cursor-pointer text-text-dim hover:text-text"
+              >
+                <CloseSmall size={14} theme="outline" fill="currentColor" />
+              </div>
+            )}
+          </div>
+          {([1, 2] as const).map((game) => (
+            <FilterChip
+              key={game}
+              compact
+              label={`PoE ${game}`}
+              title={m.settings_plg_filter_game({ version: game })}
+              active={queryGames.length > 0 ? queryGames.includes(game) : gameFilter === game}
+              onClick={() => setPickedGame(gameFilter === game ? null : game)}
+            />
+          ))}
+          <FilterChip
+            compact
+            solidInactive
+            label={
+              <>
+                <Refresh size={12} theme="outline" fill="currentColor" /> {m.common_refresh()}
+              </>
+            }
+            onClick={() => void refreshRegistry()}
+          />
         </div>
         {registryError ? (
-          <div className="text-xs text-red-400">{m.settings_plg_registry_unavailable({ error: registryError })}</div>
+          <div className="text-xs text-danger">{m.settings_plg_registry_unavailable({ error: registryError })}</div>
         ) : !registry ? (
-          <div className="text-xs text-zinc-500">{m.common_loading()}</div>
+          <div className="text-xs text-text-dim">{m.common_loading()}</div>
         ) : browseEntries.length === 0 ? (
-          <div className="text-xs text-zinc-500">{m.settings_plg_all_installed()}</div>
+          <div className="text-xs text-text-dim">{m.settings_plg_all_installed()}</div>
+        ) : visibleEntries.length === 0 ? (
+          <div className="text-xs text-text-dim">{m.settings_plg_no_match()}</div>
         ) : (
           <div className="flex flex-col gap-1">
-            {browseEntries.map((entry) => (
+            {visibleEntries.map((entry) => (
               <BrowseRow
                 key={entry.id}
                 entry={entry}

@@ -16,11 +16,14 @@ import { FilterChip } from '../../components/primitives/FilterChip'
 import { ModList } from './ModList'
 import { ScrubInput } from '../../components/primitives/ScrubInput'
 import { InfoChip } from '../../shared/InfoChip'
-import { TABLET_MODS } from '@shared/data/regex/tablet-mods'
+import { TABLET_MODS, getTabletMods } from '@shared/data/regex/tablet-mods'
+import { matchesLocalizedSearch } from '@shared/data/regex/regex-language'
+import { m } from '@shared/paraglide/messages.js'
 import { buildTabletRegex } from './tablet-engine'
 import { generateTabletPresetTags, TYPE_LABELS, type TabletTagState } from './tablet-preset-tags'
 import { useRegexTrade } from './useRegexTrade'
 import { TradeResults } from './TradeResults'
+import { buildRangeHints, selectedTradeMods } from './selected-option-regex'
 import type { RegexPreset } from '@shared/types'
 import type { GeneratorHandle, GeneratorProps } from './generator-types'
 
@@ -29,22 +32,29 @@ type WantMode = 'any' | 'all'
 
 /** Tag -> section label + order for the Affixes list. Mods carry raw tags from the
  *  generated data; we render a section per tag a mod belongs to. */
-const TAG_SECTIONS: Array<[string, string]> = [
-  ['default', 'General'],
-  ['breach', 'Breach'],
-  ['delirium', 'Delirium'],
-  ['expedition', 'Expedition'],
-  ['ritual', 'Ritual'],
-  ['abyss', 'Abyss'],
-  ['incursion', 'Incursion'],
-  ['map_boss', 'Map Boss'],
+const TAG_SECTIONS: Array<[string, () => string]> = [
+  ['default', () => m.regex_tablet_tag_general()],
+  ['breach', () => m.regex_tablet_type_breach()],
+  ['delirium', () => m.regex_tablet_type_delirium()],
+  ['expedition', () => m.regex_tablet_type_expedition()],
+  ['ritual', () => m.regex_tablet_type_ritual()],
+  ['abyss', () => m.regex_tablet_type_abyss()],
+  ['incursion', () => 'Incursion'],
+  ['map_boss', () => m.regex_tablet_tag_map_boss()],
 ]
 
-function tabletRangeHint(id: string | number): string | undefined {
-  const mod = TABLET_MODS.find((m) => m.id === Number(id))
-  if (!mod || mod.ranges[0]?.length !== 2) return undefined
-  return `${mod.ranges[0][0]}-${mod.ranges[0][1]}`
+const TABLET_TYPE_LOCALIZED: Record<string, () => string> = {
+  irradiated: () => m.regex_tablet_type_irradiated(),
+  ritual: () => m.regex_tablet_type_ritual(),
+  delirium: () => m.regex_tablet_type_delirium(),
+  breach: () => m.regex_tablet_type_breach(),
+  abyss: () => m.regex_tablet_type_abyss(),
+  temple: () => m.regex_tablet_type_temple(),
+  overseer: () => m.regex_tablet_type_overseer(),
+  expedition: () => m.regex_tablet_type_expedition(),
 }
+
+const ENGLISH_TEXT_BY_ID = new Map(TABLET_MODS.map((m) => [m.id, formatModText(m.text)]))
 
 export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(function TabletGenerator(
   {
@@ -56,10 +66,14 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
     sharedSavePanel,
     sharedSavedPresets,
     onPanelOpen,
+    regexLang = 'en',
   },
   ref,
 ) {
   const key = useRegexKey()
+  const activeMods = useMemo(() => getTabletMods(regexLang), [regexLang])
+  const rangeHints = useMemo(() => buildRangeHints(activeMods), [activeMods])
+  const tabletRangeHint = (id: string | number): string | undefined => rangeHints.get(Number(id))
 
   const [want, setWant] = usePersistedSet<number>(key('tablet-want'))
   const [wantMode, setWantMode] = usePersistedString<WantMode>(key('tablet-want-mode'), 'any')
@@ -100,12 +114,13 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
   }
 
   const regex = buildTabletRegex({
-    mods: TABLET_MODS,
+    mods: activeMods,
     rarity: { normal, magic, rare },
     type,
     uses: { enabled: usesEnabled, value: usesValue },
     selections: { want, wantMode, wantValues },
     round10,
+    lang: regexLang,
   })
 
   useEffect(() => {
@@ -219,20 +234,26 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
   const setType = (k: string, v: boolean): void => setTypeFlags((prev) => ({ ...prev, [k]: v }))
 
   // Build tag-grouped affix sections (a mod appears under each tag it carries),
-  // filtered by search on the rendered text.
-  const matches = (text: string): boolean => !search || formatModText(text).toLowerCase().includes(search.toLowerCase())
+  // filtered by search across localized text, search keywords, and English text.
+  const matches = (m: (typeof activeMods)[number]): boolean =>
+    matchesLocalizedSearch(search, formatModText(m.text), m.searchText, ENGLISH_TEXT_BY_ID.get(m.id))
   // Tag sections whose tag matches a selected Type qualifier (e.g. Breach) float to
   // the top so the relevant affixes lead the list. Stable sort keeps the original
   // TAG_SECTIONS order within the promoted and non-promoted groups.
   const promotedTags = new Set(TYPE_LABELS.filter(([k]) => type[k]).map(([k]) => k as string))
-  const grouped = TAG_SECTIONS.map(([tagKey, label]) => ({
-    label,
+  const grouped = TAG_SECTIONS.map(([tagKey, getLabel]) => ({
+    label: getLabel(),
     key: tagKey,
     color: TAB_COLORS.want,
-    mods: TABLET_MODS.filter((m) => m.tags.includes(tagKey) && matches(m.text)).map((m) => ({
-      id: m.id,
-      text: m.text,
-    })),
+    mods: activeMods
+      .filter((m) => m.tags.includes(tagKey) && matches(m))
+      .map((m) => ({
+        id: m.id,
+        text: m.text,
+        ...(regexLang === 'tr' && m.translated === false && m.searchText
+          ? { detail: m.searchText, detailTitle: 'Türkçe arama / açıklama' }
+          : {}),
+      })),
   }))
     .filter((g) => g.mods.length > 0)
     .sort((a, b) => (promotedTags.has(a.key) ? 0 : 1) - (promotedTags.has(b.key) ? 0 : 1))
@@ -251,7 +272,7 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
           <FilterChip
             label={
               <>
-                <Search size={12} theme="outline" fill="currentColor" /> Search
+                <Search size={12} theme="outline" fill="currentColor" /> {m.regex_search_chip()}
               </>
             }
             active={searchOpen}
@@ -273,11 +294,11 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
             label={
               showTradeResults ? (
                 <>
-                  <Left size={12} theme="outline" fill="currentColor" /> Go Back
+                  <Left size={12} theme="outline" fill="currentColor" /> {m.regex_go_back()}
                 </>
               ) : (
                 <>
-                  <Buy size={12} theme="outline" fill="currentColor" /> Trade
+                  <Buy size={12} theme="outline" fill="currentColor" /> {m.regex_trade_chip()}
                 </>
               )
             }
@@ -290,13 +311,12 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
               }
               setSearchOpen(false)
               setSearch('')
-              const wantTexts = TABLET_MODS.filter((m) => want.has(m.id)).map((m) => m.text)
+              const wantMods = selectedTradeMods(TABLET_MODS, want, wantValues, rangeHints)
               setExpandedListing(null)
               await trade.runSearch(() =>
                 window.api.tabletRegexTrade({
-                  wantTexts,
+                  wantMods,
                   wantMode,
-                  wantValues,
                   rarity: { normal, magic, rare },
                   typeFlags,
                   uses: { enabled: usesEnabled, value: usesValue },
@@ -318,7 +338,7 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
           <div className="relative">
             <input
               type="text"
-              placeholder="Search affixes..."
+              placeholder={m.regex_search_affixes_placeholder()}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full text-[11px] bg-black/30 rounded px-2 py-[5px] border-none pr-6"
@@ -361,8 +381,8 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
         <div className="flex gap-1 px-2 pt-1 pb-0 bg-bg-card">
           {(
             [
-              ['qualifiers', 'Qualifiers', AddOne, qualifierCount],
-              ['affixes', 'Affixes', Components, want.size],
+              ['qualifiers', m.regex_subtab_qualifiers(), AddOne, qualifierCount],
+              ['affixes', m.regex_subtab_affixes(), Components, want.size],
             ] as const
           ).map(([k, label, Icon, count], i, arr) => {
             const isActive = tab === k
@@ -413,13 +433,13 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
           style={{ background: 'var(--bg-solid)' }}
         >
           <FilterChip
-            label="Any"
+            label={m.regex_match_any()}
             active={wantMode === 'any'}
             onClick={() => setWantMode('any')}
             color={TAB_COLORS.want}
           />
           <FilterChip
-            label="All"
+            label={m.regex_match_all()}
             active={wantMode === 'all'}
             onClick={() => setWantMode('all')}
             color={TAB_COLORS.want}
@@ -444,17 +464,23 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
 
       {!showTradeResults && tab === 'qualifiers' && (
         <div className="flex-1 overflow-y-auto bg-bg-card">
-          <QualifierSection label="RARITY">
-            <ToggleRow label="Normal" checked={normal} onChange={setNormal} />
-            <ToggleRow label="Magic" checked={magic} onChange={setMagic} alt />
-            <ToggleRow label="Rare" checked={rare} onChange={setRare} />
+          <QualifierSection label={m.regex_sec_rarity()}>
+            <ToggleRow label={m.regex_rarity_normal()} checked={normal} onChange={setNormal} />
+            <ToggleRow label={m.regex_rarity_magic()} checked={magic} onChange={setMagic} alt />
+            <ToggleRow label={m.regex_rarity_rare()} checked={rare} onChange={setRare} />
           </QualifierSection>
-          <QualifierSection label="TYPE">
+          <QualifierSection label={m.regex_tablet_sec_type()}>
             {TYPE_LABELS.map(([k, label], i) => (
-              <ToggleRow key={k} label={label} checked={type[k]} onChange={(v) => setType(k, v)} alt={i % 2 === 1} />
+              <ToggleRow
+                key={k}
+                label={TABLET_TYPE_LOCALIZED[k]?.() ?? label}
+                checked={type[k]}
+                onChange={(v) => setType(k, v)}
+                alt={i % 2 === 1}
+              />
             ))}
           </QualifierSection>
-          <QualifierSection label="USES REMAINING">
+          <QualifierSection label={m.regex_tablet_sec_uses()}>
             <div className="flex items-center gap-2 px-3 py-[6px]">
               <div
                 className="flex items-center gap-2 flex-1 cursor-pointer select-none"
@@ -462,7 +488,7 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
               >
                 <RegexCheckbox checked={usesEnabled} color={TAB_COLORS.qualifiers} />
                 <span className="text-[11px]" style={{ color: usesEnabled ? 'var(--text)' : 'var(--text-dim)' }}>
-                  Minimum uses remaining
+                  {m.regex_tablet_min_uses()}
                 </span>
               </div>
               <ScrubInput
@@ -475,8 +501,8 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
               />
             </div>
           </QualifierSection>
-          <QualifierSection label="OUTPUT">
-            <ToggleRow label="Round down to nearest 10 (saves space)" checked={round10} onChange={setRound10} />
+          <QualifierSection label={m.regex_sec_output()}>
+            <ToggleRow label={m.regex_round10_compact()} checked={round10} onChange={setRound10} />
           </QualifierSection>
         </div>
       )}
@@ -487,10 +513,7 @@ export const TabletGenerator = forwardRef<GeneratorHandle, GeneratorProps>(funct
 function QualifierSection({ label, children }: { label: string; children: React.ReactNode }): JSX.Element {
   return (
     <div>
-      <div
-        className="flex items-center gap-2 px-3 py-[8px] sticky-group-header sticky top-0 z-[1]"
-        style={{ height: 39, boxSizing: 'border-box' }}
-      >
+      <div className="flex items-center gap-2 px-3 py-[8px] sticky-group-header sticky top-0 z-[1]">
         <span className="text-[11px] uppercase tracking-wider font-bold flex-1 text-text">{label}</span>
       </div>
       {children}

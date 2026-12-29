@@ -91,4 +91,54 @@ describe('poe2 magic base-type extraction (#402)', () => {
     ].join('\n')
     expect(parseItemText(text)!.baseType).toBe('Iron Greatsword')
   })
+
+  // PoE2 1.0: Shields split into Tower Shields / Crest Shields / Targes, and the
+  // Shadow brought Traps. Header-less basic copies (no affix names) must still
+  // resolve the base from the new classes' enumerated bases.
+  it.each([
+    ['Tower Shields', 'Sturdy Splintered Tower Shield of the Lynx', 'Splintered Tower Shield'],
+    ['Crest Shields', 'Glinting Blazon Crest Shield of Skill', 'Blazon Crest Shield'],
+    ['Targes', 'Reinforced Golden Targe of the Fox', 'Golden Targe'],
+    ['Traps', 'Heated Clay Trap of the Brute', 'Clay Trap'],
+    ['Daggers', 'Sharpened Phantom Kris of Ease', 'Phantom Kris'],
+    ['One Hand Swords', 'Glinting Kopis of the Wrestler', 'Kopis'],
+  ])('extracts a magic %s base without advanced mod headers', (itemClass, name, base) => {
+    const text = [
+      `Item Class: ${itemClass}`,
+      'Rarity: Magic',
+      name,
+      '--------',
+      'Item Level: 70',
+      '--------',
+      '+10 to Strength',
+    ].join('\n')
+    expect(parseItemText(text)!.baseType).toBe(base)
+  })
+
+  // "of Verisium" ends in a real currency name, so the filter's own
+  // `BaseType "Verisium"` token matched inside the tablet's suffix and the
+  // tablet priced as the currency.
+  const affixedText = (itemClass: string, name: string, headers: string[]) =>
+    [`Item Class: ${itemClass}`, 'Rarity: Magic', name, '--------', 'Item Level: 80', '--------', ...headers].join('\n')
+  const verisiumHeaders = [
+    '{ Prefix Modifier "Challenger\'s" (Tier: 1) }',
+    '10% increased Quantity of Expedition Artifacts dropped by Monsters in Map',
+    '{ Suffix Modifier "of Verisium" (Tier: 1) }',
+    'Expeditions contain 1 Additional Verisium Sentry in Map',
+  ]
+
+  it.each([
+    ['with', verisiumHeaders],
+    ['without', [verisiumHeaders[1], verisiumHeaders[3]]],
+  ])('does not take a currency name in a tablet suffix as the base, %s mod headers', (_, headers) => {
+    registerFilterBaseTypes(['Verisium'])
+    const text = affixedText('Tablet', "Challenger's Expedition Tablet of Verisium", headers)
+    expect(parseItemText(text)!.baseType).toBe('Expedition Tablet')
+  })
+
+  it('ignores filter tokens inside affix names for classes with no enumerated bases', () => {
+    registerFilterBaseTypes(['Verisium'])
+    const text = affixedText('Unlisted Class', "Challenger's Mystery Widget of Verisium", verisiumHeaders)
+    expect(parseItemText(text)!.baseType).toBe('Mystery Widget')
+  })
 })

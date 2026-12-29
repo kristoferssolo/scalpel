@@ -5,6 +5,7 @@
     url('./assets/fonts/Fontin-SmallCaps.woff') format('woff');
   font-weight: 400;
   font-style: normal;
+  font-display: swap;
 }
 
 @tailwind base;
@@ -113,6 +114,21 @@ button.btn-bounce:active {
   transform: scale(1.18);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  button.btn-bounce:active {
+    transform: none;
+  }
+  .readable-ui,
+  .readable-ui *,
+  button.btn-bounce {
+    /* Keep animationend and transitionend for panel cleanup. */
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* Ghost variant: no idle bg, opaque hover/selected. Used for the whiteboard
  * toolbar's tool buttons, where the toolbar pill itself provides the surface
  * and tool buttons should melt into it until interacted with. */
@@ -166,7 +182,6 @@ select {
   cursor: pointer;
   padding: 10px 12px;
   font-size: 12px;
-  font-family: var(--font-mono);
   -webkit-appearance: none;
   appearance: none;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='rgba(255,255,255,0.4)' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
@@ -241,6 +256,170 @@ input[type='range']::-webkit-slider-thumb {
 input[type='range']:focus {
   outline: none;
 }
+
+.readable-ui {
+  caret-color: var(--accent);
+}
+.readable-ui p {
+  text-wrap: pretty;
+}
+.readable-ui :is(h1, h2, h3) {
+  text-wrap: balance;
+}
+.readable-ui :is(button, input, select, textarea, [role='button']):focus-visible,
+.readable-ui [role='switch']:focus-visible,
+.readable-ui .setting-box:has(select:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.readable-ui :is(input, textarea)::placeholder {
+  color: var(--text-dim);
+  opacity: 1;
+}
+.readable-ui .setting-box .value.placeholder {
+  color: var(--text-dim);
+  opacity: 1;
+}
+
+.tab-visibility[aria-pressed='false']::after {
+  content: '';
+  position: absolute;
+  width: 85%;
+  height: 2px;
+  background: currentColor;
+  box-shadow: 0 0 0 1px var(--bg-solid);
+  transform: rotate(-45deg);
+}
+
+/* The hit zones are inside the overlay's click-through rectangle. The grip
+   stays on the edge facing away from the game sidebar. */
+button.panel-resize {
+  position: absolute;
+  z-index: 5;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-dim);
+  touch-action: none;
+  user-select: none;
+}
+button.panel-resize-width {
+  top: 8px;
+  bottom: 12px;
+  width: 5px;
+  cursor: ew-resize;
+}
+button.panel-resize-height {
+  bottom: 0;
+  width: calc(100% - 24px);
+  height: 6px;
+  margin-inline: 12px;
+  cursor: ns-resize;
+}
+/* The whole edge can be dragged. Only a short two-line grip shows on it. */
+button.panel-resize:is(.panel-resize-width, .panel-resize-height)::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  opacity: 0.75;
+}
+button.panel-resize-width::after {
+  width: 4px;
+  height: 16px;
+  border-inline: 1px solid currentColor;
+}
+button.panel-resize-height::after {
+  width: 16px;
+  height: 4px;
+  border-block: 1px solid currentColor;
+}
+button.panel-resize:is(:hover, :active, :focus-visible)::after {
+  opacity: 1;
+}
+button.panel-resize-both {
+  bottom: 0;
+  width: 12px;
+  height: 12px;
+  display: grid;
+  place-items: center;
+  cursor: nwse-resize;
+}
+button.panel-resize-both.left-0 {
+  cursor: nesw-resize;
+}
+.panel-resize-both.left-0 svg {
+  transform: scaleX(-1);
+}
+
+/* Keep header controls and results in one scroll surface when a short
+   window or large type leaves too little room for a separate list. */
+.regex-workspace {
+  overflow-y: auto;
+}
+.regex-workspace .setting-box span.value {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.regex-workspace .setting-box .value.select-all {
+  max-height: 4lh;
+  overflow-y: auto;
+}
+.compact-price .price-workspace {
+  overflow-y: auto;
+}
+.compact-price .price-workspace > .overflow-y-auto {
+  flex: none;
+  overflow: visible;
+}
+/* Too short to spare the room: only the category bar stays at the top. */
+.compact-price .price-pinned {
+  position: relative;
+  top: auto;
+}
+/* Tabbing to something above must not leave it behind the pinned rows. */
+.price-list :is(button, input, [tabindex]) {
+  scroll-margin-top: calc(var(--dock-bar, 0px) + var(--dock-search, 0px) + 28px);
+}
+.price-list .sticky :is(button, [tabindex]) {
+  scroll-margin-top: 0;
+}
+/* Positioned so the badges' screen-reader text scrolls with its row. Otherwise
+   it counts towards the workspace, which then gets a second scrollbar. */
+.regex-workspace > .overflow-y-auto {
+  position: relative;
+  min-height: 12em;
+}
+.regex-workspace > :not(.flex-1) {
+  flex-shrink: 0;
+}
+.regex-workspace > div > div:has(> button[aria-pressed]) {
+  flex-wrap: wrap;
+}
+.compact-regex .regex-workspace .sticky-group-header {
+  position: static;
+}
+.compact-regex .regex-workspace > .overflow-y-auto {
+  flex: none;
+  overflow: visible;
+}
+@container regex (width < 18em) {
+  .regex-workspace .setting-box {
+    flex-wrap: wrap;
+    gap: 0.25em;
+  }
+  .regex-workspace .setting-box .value {
+    flex: 1 1 9em;
+  }
+  .regex-workspace .setting-box button.primary {
+    margin-left: auto;
+  }
+}
+.readable-ui button.panel-resize:is(:hover, :active, :focus-visible) {
+  background: transparent;
+  color: var(--accent);
+  outline: none;
+}
 .range-thumb::-webkit-slider-thumb {
   pointer-events: auto;
 }
@@ -267,7 +446,7 @@ input[type='number']::-webkit-outer-spin-button {
   }
 
   .settings-section-title {
-    @apply text-[10px] text-accent tracking-[1.5px] uppercase font-bold;
+    @apply text-[12px] text-accent tracking-[0.12em] uppercase font-bold;
   }
 
   .setting-box {
@@ -276,6 +455,10 @@ input[type='number']::-webkit-outer-spin-button {
   }
   .setting-box .value {
     @apply font-mono text-xs text-text truncate;
+  }
+  .setting-box[role='switch'] .value {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .setting-box .value.dim {
     @apply text-text-dim;
@@ -321,6 +504,7 @@ input[type='number']::-webkit-outer-spin-button {
   }
 
   .sticky-group-header {
+    min-height: 39px;
     background: var(--bg-solid);
     border-bottom: 1px solid rgba(60, 70, 120, 0.4);
     box-shadow: 0 -2px 0 0 var(--bg-solid);
@@ -618,9 +802,6 @@ body.dragging * {
 .rate-limit-bar:hover .rate-limit-tooltip {
   opacity: 1 !important;
 }
-.exchange-rate-chip:hover .exchange-rate-tooltip {
-  opacity: 1 !important;
-}
 
 /* ─── Skeleton shimmer ────────────────────────────────────────────────────── */
 /* Overlay that sweeps a soft highlight across a neutral placeholder background.
@@ -641,5 +822,44 @@ body.dragging * {
   }
   100% {
     transform: translateX(100%);
+  }
+}
+
+/* A stat's text where its tier chip sits over the end of the last line. The text
+ * fades out before the chip; --under-chip: 1 brings the hidden part back. */
+@property --under-chip {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+.stat-text-under-chip {
+  flex: 1;
+  transition: --under-chip 150ms;
+  mask:
+    linear-gradient(#000, #000) top / 100% calc(100% - 1lh) no-repeat,
+    linear-gradient(
+      to right,
+      #000 calc(100% - var(--chip-width) - 32px),
+      rgb(0 0 0 / var(--under-chip)) calc(100% - var(--chip-width) - 4px)
+    )
+    bottom / 100% 1lh no-repeat;
+}
+
+/* Runs along the top of the old results while a new search is out. */
+.results-loading-line {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 35%;
+  height: 2px;
+  background: var(--accent);
+  animation: results-loading-line 1s linear infinite;
+}
+@keyframes results-loading-line {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(286%);
   }
 }

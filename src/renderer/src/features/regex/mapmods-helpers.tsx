@@ -19,9 +19,9 @@ export const TAB_COLORS = {
 } as const
 
 /** Label text for a row in the regex tool's lists (mods, qualifiers, map state).
- *  12px in --text whether or not the row is on: the checkbox and row tint carry the
+ *  14px in --text whether or not the row is on: the checkbox and row tint carry the
  *  state, so the label itself stays readable over a busy game frame. */
-export const ROW_LABEL_CLASS = 'text-[12px] leading-snug text-text'
+export const ROW_LABEL_CLASS = 'text-[14px] leading-snug text-text'
 
 /** The P/S badge on every map mod row. Pass it last in a row's badges so the letters
  *  sit in one column at the row's right edge. */
@@ -36,12 +36,21 @@ export const AFFIX_BADGES: Record<MapAffix, ModListBadge> = {
  *  rendering a native HTML checkbox that looks like a different component. */
 export function RegexCheckbox({ checked, color }: { checked: boolean; color: string }): JSX.Element {
   return (
-    <div
-      className="w-[14px] h-[14px] shrink-0 rounded-[3px] flex items-center justify-center transition-[background] duration-100"
+    <span
+      aria-hidden
+      className="w-[14px] h-[14px] min-w-[1em] min-h-[1em] shrink-0 rounded-[3px] flex items-center justify-center transition-[background] duration-100"
       style={{ background: checked ? color : 'rgba(255,255,255,0.1)' }}
     >
-      {checked && <span className="text-[10px] text-[#171821] font-bold leading-none">&#10003;</span>}
-    </div>
+      {checked && (
+        // The want/avoid fills are the same in every theme, so their tick is too.
+        <span
+          className="text-[10px] font-bold leading-none"
+          style={{ color: color === 'var(--accent)' ? 'var(--bg-solid)' : '#171821' }}
+        >
+          &#10003;
+        </span>
+      )}
+    </span>
   )
 }
 
@@ -108,7 +117,7 @@ export function loadSet<T = number>(key: string): Set<T> {
  *    - `usePersistedJSON`   -- arbitrary JSON for objects/arrays
  *    - `usePersistedSet`    -- JSON array, rehydrated as `Set` */
 
-function usePersistedStorage<T>(
+export function usePersistedStorage<T>(
   storageKey: string,
   initLazy: () => T,
   serialize: (v: T) => string,
@@ -293,10 +302,7 @@ export function TagSourceIcon({ source, size = 12 }: { source?: string; size?: n
 export function QualifierSection({ label, children }: { label: string; children: React.ReactNode }): JSX.Element {
   return (
     <div>
-      <div
-        className="flex items-center gap-2 px-3 py-[8px] sticky-group-header sticky top-0 z-[1]"
-        style={{ height: 39, boxSizing: 'border-box' }}
-      >
+      <div className="flex items-center gap-2 px-3 py-[8px] sticky-group-header sticky top-0 z-[1]">
         <span className="text-[11px] uppercase tracking-wider font-bold flex-1 text-text">{label}</span>
       </div>
       {children}
@@ -304,7 +310,7 @@ export function QualifierSection({ label, children }: { label: string; children:
   )
 }
 
-/** Checkbox row, shared by the vendor generators. `labelColor` tints the label
+/** Checkbox row, shared by the regex generators. `labelColor` tints the label
  *  while unchecked (gem-color tinting); checked rows always read as active text. */
 export function ToggleRow({
   label,
@@ -320,18 +326,18 @@ export function ToggleRow({
   labelColor?: string
 }): JSX.Element {
   return (
-    <div
-      className="flex items-center gap-2 px-3 py-[6px] cursor-pointer select-none"
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      className="flex w-full text-left rounded-none items-center gap-2 px-3 py-[6px] select-none"
       style={{ background: alt ? 'rgba(255,255,255,0.02)' : 'transparent' }}
       onClick={onChange}
     >
       <RegexCheckbox checked={checked} color={TAB_COLORS.qualifiers} />
-      <span
-        className="text-[11px] flex-1"
-        style={{ color: checked ? 'var(--text)' : (labelColor ?? 'var(--text-dim)') }}
-      >
+      <span className={`${ROW_LABEL_CLASS} flex-1`} style={{ color: checked ? undefined : labelColor }}>
         {label}
       </span>
-    </div>
+    </button>
   )
 }

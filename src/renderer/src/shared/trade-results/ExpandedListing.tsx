@@ -1,12 +1,16 @@
 import { Star } from '@icon-park/react'
+import { useMemo } from 'react'
+import type { ModHighlight } from '@shared/types'
 import type { Listing } from '../trade-types'
 import { ATZOATL_KEY_ROOMS } from '@shared/data/trade/atzoatl'
 import { ModLine } from './ModLine'
+import { listingMods, type ModSearch } from './listing-mods'
 import { RARITY_COLORS, MOD_COLORS, getItemSize } from './constants'
 import { RuneSocketOverlayPoe2 } from '../../components/sockets/RuneSocketOverlay.poe2'
-import { SocketOverlayPoe1, type SocketSpec } from '../../components/sockets/SocketOverlay.poe1'
+import { SocketOverlayPoe1 } from '../../components/sockets/SocketOverlay.poe1'
 import { usePoeVersion } from '../poe-version-context'
 import { isSkillGem } from '@shared/poe-item'
+import { m } from '@shared/paraglide/messages.js'
 
 const MOD_SEPARATOR = {
   backgroundImage: 'linear-gradient(90deg, transparent, var(--border) 20%, var(--border) 80%, transparent)',
@@ -17,12 +21,25 @@ const MOD_SEPARATOR = {
 
 interface ExpandedListingProps {
   listing: Listing
+  modSearch?: ModSearch
+  hideBondedMods?: boolean
+  modHighlight?: ModHighlight
   itemClass: string
   itemName: string
   itemRarity: string
 }
 
 function copyItemToClipboard(d: Listing['itemData'] & {}, rarity: string, btn: HTMLElement): void {
+  navigator.clipboard.writeText(d.copyText ?? fallbackCopyText(d, rarity))
+  const resetLabel = m.trade_copy_to_clipboard()
+  btn.textContent = m.price_check_copied()
+  setTimeout(() => {
+    btn.textContent = resetLabel
+  }, 1500)
+}
+
+/** Minimal text for a listing main could not render GGG's copy text for (#697). */
+function fallbackCopyText(d: Listing['itemData'] & {}, rarity: string): string {
   const lines: string[] = []
   lines.push(`Rarity: ${rarity}`)
   if (d.name && d.name !== d.baseType) lines.push(d.name)
@@ -53,23 +70,35 @@ function copyItemToClipboard(d: Listing['itemData'] & {}, rarity: string, btn: H
   }
   // Veiled affixes copy as the in-game line so a pasted listing parses as veiled.
   for (const slot of d.veiledSlots ?? []) lines.push(slot === 'prefix' ? 'Veiled Prefix' : 'Veiled Suffix')
-  navigator.clipboard.writeText(lines.join('\n'))
-  btn.textContent = 'Copied!'
-  setTimeout(() => {
-    btn.textContent = 'Copy to Clipboard'
-  }, 1500)
+  return lines.join('\n')
 }
 
-export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }: ExpandedListingProps): JSX.Element {
+export function ExpandedListing({
+  listing: l,
+  modSearch,
+  hideBondedMods,
+  modHighlight,
+  itemClass,
+  itemName,
+  itemRarity,
+}: ExpandedListingProps): JSX.Element {
   const d = l.itemData!
+  const mods = useMemo(() => listingMods(d, modSearch, hideBondedMods), [d, modSearch, hideBondedMods])
   const [slotW, slotH] = getItemSize(itemClass, d.name || itemName)
   const artW = slotW * 50
   // PoE2 skill gems can have up to 5 sockets which render as a 2x3 grid 90px tall; bump the art tile so the overlay fits.
   const artH = isSkillGem({ itemClass }) ? 100 : slotH * 40
 
+  const levels = [
+    d.ilvl ? m.trade_ilvl({ level: d.ilvl }) : null,
+    d.requiredLevel ? m.trade_required_level({ level: d.requiredLevel }) : null,
+  ]
+    .filter(Boolean)
+    .join(', ')
+
   return (
     <div
-      className="px-4 py-3 bg-black/25 flex items-center gap-[14px] relative overflow-hidden border-l-[3px] border-l-[rgba(200,169,110,0.7)]"
+      className="px-4 py-3 bg-black/25 flex items-center gap-[14px] relative overflow-hidden border-l-[3px] border-l-[color:color-mix(in_srgb,var(--accent)_70%,transparent)]"
       style={{ minHeight: artH + 24 }}
     >
       {/* Background blur */}
@@ -95,7 +124,12 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
             <img src={l.icon} alt="" className="relative object-contain" style={{ width: artW, height: artH }} />
             {d.sockets && d.sockets.length > 0 && (
               <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                <SocketOverlay sockets={d.sockets} itemClass={itemClass} itemName={d.name || itemName} />
+                <SocketOverlay
+                  sockets={d.sockets}
+                  itemClass={itemClass}
+                  itemName={d.name || itemName}
+                  hideBondedMods={hideBondedMods}
+                />
               </div>
             )}
           </div>
@@ -110,7 +144,7 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
         }}
         className="absolute top-3 right-4 px-2 py-[3px] text-[9px] leading-none font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-text-dim hover:text-text border-none rounded-[3px] cursor-pointer z-[2] transition-colors"
       >
-        Copy to Clipboard
+        {m.trade_copy_to_clipboard()}
       </button>
 
       {/* Item info + mods */}
@@ -123,19 +157,19 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
         {d.baseType && (
           <div className="text-[10px] text-text-dim">
             {d.name !== d.baseType ? d.baseType : ''}
-            {d.ilvl ? `${d.name !== d.baseType ? ' ' : ''}(iLvl ${d.ilvl})` : ''}
+            {levels ? `${d.name !== d.baseType ? ' ' : ''}(${levels})` : ''}
           </div>
         )}
         {d.memoryStrands != null && (
           <div className="text-[10px] text-text-dim">
-            Memory Strands: <span className="text-[#00e0be] font-semibold">{d.memoryStrands}</span>
+            {m.trade_memory_strands()} <span className="text-[#00e0be] font-semibold">{d.memoryStrands}</span>
           </div>
         )}
         {/* Same green the price-check row uses for this filter (MOD_COLORS.gem), so the
          *  number reads as the same thing in both places. */}
         {d.intangibility != null && (
           <div className="text-[10px]" style={{ color: MOD_COLORS.gem }}>
-            Intangibility: <span className="font-semibold">{d.intangibility}%</span>
+            {m.trade_intangibility()} <span className="font-semibold">{d.intangibility}%</span>
           </div>
         )}
         {/* Map properties (tier, IIQ, pack size, etc.) */}
@@ -151,14 +185,15 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
 
         {d.storedExperience != null && (
           <div className="text-[10px] text-text-dim">
-            Stored Experience: <span className="text-text font-semibold">{d.storedExperience.toLocaleString()}</span>
+            {m.trade_stored_experience()}{' '}
+            <span className="text-text font-semibold">{d.storedExperience.toLocaleString()}</span>
           </div>
         )}
 
         {/* Temple rooms */}
         {d.templeOpenRooms && d.templeOpenRooms.length > 0 && (
           <div className="mt-1 pt-1 w-full" style={MOD_SEPARATOR}>
-            <div className="text-[9px] text-text-dim uppercase tracking-wider mb-[2px]">Open Rooms</div>
+            <div className="text-[9px] text-text-dim uppercase tracking-wider mb-[2px]">{m.trade_open_rooms()}</div>
             {d.templeOpenRooms.map((room, ri) => {
               const isKey = ATZOATL_KEY_ROOMS.has(room)
               return (
@@ -174,7 +209,9 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
             })}
             {d.templeObstructedRooms && d.templeObstructedRooms.length > 0 && (
               <>
-                <div className="text-[9px] text-text-dim uppercase tracking-wider mt-1 mb-[2px]">Obstructed</div>
+                <div className="text-[9px] text-text-dim uppercase tracking-wider mt-1 mb-[2px]">
+                  {m.trade_obstructed()}
+                </div>
                 {d.templeObstructedRooms.map((room, ri) => (
                   <div key={ri} className="text-[10px] text-text-dim text-center">
                     {room}
@@ -191,12 +228,13 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
             {d.chartZone && <span className="text-text font-semibold">{d.chartZone}</span>}
             {d.areaLevel && (
               <span>
-                Area Level: <span className="text-text font-semibold">{d.areaLevel}</span>
+                {m.price_check_area_level()} <span className="text-text font-semibold">{d.areaLevel}</span>
               </span>
             )}
             {d.heistJob && (
               <span>
-                {d.heistJob.skill}: <span className="text-text font-semibold">Lv{d.heistJob.level}</span>
+                {d.heistJob.skill}:{' '}
+                <span className="text-text font-semibold">{m.price_check_lv({ level: d.heistJob.level })}</span>
               </span>
             )}
           </div>
@@ -207,12 +245,12 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
           <div className="text-[10px] text-text-dim flex gap-2">
             {d.gemLevel && (
               <span>
-                Level: <span className="text-text font-semibold">{d.gemLevel}</span>
+                {m.trade_level_label()} <span className="text-text font-semibold">{d.gemLevel}</span>
               </span>
             )}
             {d.quality && (
               <span>
-                Quality: <span className="text-text font-semibold">+{d.quality}%</span>
+                {m.trade_quality_label()} <span className="text-text font-semibold">+{d.quality}%</span>
               </span>
             )}
           </div>
@@ -261,19 +299,31 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
         )}
 
         {/* Enchant mods */}
-        {d.enchantMods && d.enchantMods.length > 0 && (
+        {mods.enchant.length > 0 && (
           <div className="mt-1 pt-1 w-full" style={MOD_SEPARATOR}>
-            {d.enchantMods.map((mod, mi) => (
-              <ModLine key={mi} text={mod} color={MOD_COLORS.enchant} />
+            {mods.enchant.map((mod, mi) => (
+              <ModLine
+                key={mi}
+                text={mod.text}
+                color={MOD_COLORS.enchant}
+                comparison={mod.comparison}
+                highlight={modHighlight}
+              />
             ))}
           </div>
         )}
 
         {/* Rune mods (PoE2 socketed runes) */}
-        {d.runeMods && d.runeMods.length > 0 && (
+        {mods.rune.length > 0 && (
           <div className="mt-1 pt-1 w-full" style={MOD_SEPARATOR}>
-            {d.runeMods.map((mod, mi) => (
-              <ModLine key={mi} text={mod} color={MOD_COLORS.rune} />
+            {mods.rune.map((mod, mi) => (
+              <ModLine
+                key={mi}
+                text={mod.text}
+                color={MOD_COLORS.rune}
+                comparison={mod.comparison}
+                highlight={modHighlight}
+              />
             ))}
           </div>
         )}
@@ -315,61 +365,45 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
                 style={{ color: MOD_COLORS.skill }}
               >
                 {gs.icon && <img src={gs.icon} alt="" className="w-4 h-4 object-contain" />}
-                <span>Grants Skill: {gs.text}</span>
+                <span>{m.trade_grants_skill({ skill: gs.text })}</span>
               </div>
             ))}
           </div>
         )}
 
         {/* Implicit mods */}
-        {d.implicitMods && d.implicitMods.length > 0 && (
+        {mods.implicit.length > 0 && (
           <div className="mt-1 pt-1 w-full" style={MOD_SEPARATOR}>
-            {d.implicitMods.map((mod, mi) => (
-              <ModLine key={mi} text={mod} color={MOD_COLORS.implicit} tierInfo={d.modTiers?.[mod]} />
+            {mods.implicit.map((mod, mi) => (
+              <ModLine
+                key={mi}
+                text={mod.text}
+                color={MOD_COLORS.implicit}
+                tierInfo={d.modTiers?.[mod.text]}
+                comparison={mod.comparison}
+                highlight={modHighlight}
+              />
             ))}
           </div>
         )}
 
         {/* Explicit mods */}
-        {((d.explicitMods?.length ?? 0) > 0 || (d.veiledSlots?.length ?? 0) > 0) && (
+        {(mods.explicit.length > 0 || (d.veiledSlots?.length ?? 0) > 0) && (
           <div className="mt-[2px] pt-1 w-full" style={MOD_SEPARATOR}>
-            {(() => {
-              const fracturedSet = new Set(d.fracturedMods ?? [])
-              const foulbornSet = new Set(d.foulbornMods ?? [])
-              const craftedSet = new Set(d.craftedMods ?? [])
-              const desecratedSet = new Set(d.desecratedMods ?? [])
-              const tiers = d.modTiers
-              const mods = d.explicitMods ?? []
-              const fractured = mods.filter((m) => fracturedSet.has(m))
-              const prefixes = mods.filter((m) => !fracturedSet.has(m) && tiers?.[m]?.tier?.startsWith('P'))
-              const suffixes = mods.filter((m) => !fracturedSet.has(m) && tiers?.[m]?.tier?.startsWith('S'))
-              const other = mods.filter(
-                (m) => !fracturedSet.has(m) && !tiers?.[m]?.tier?.startsWith('P') && !tiers?.[m]?.tier?.startsWith('S'),
-              )
-              const sorted = [...fractured, ...prefixes, ...suffixes, ...other]
-              return sorted.map((mod, mi) => (
-                <ModLine
-                  key={mi}
-                  text={mod}
-                  color={
-                    foulbornSet.has(mod)
-                      ? MOD_COLORS.foulborn
-                      : fracturedSet.has(mod)
-                        ? MOD_COLORS.fractured
-                        : craftedSet.has(mod)
-                          ? MOD_COLORS.crafted
-                          : desecratedSet.has(mod)
-                            ? MOD_COLORS.desecrated
-                            : MOD_COLORS.explicit
-                  }
-                  tierInfo={tiers?.[mod]}
-                />
-              ))
-            })()}
+            {mods.explicit.map((mod, mi) => (
+              <ModLine
+                key={mi}
+                text={mod.text}
+                color={MOD_COLORS[mod.domain === 'mutated' ? 'foulborn' : mod.domain]}
+                tierInfo={d.modTiers?.[mod.text]}
+                comparison={mod.comparison}
+                highlight={modHighlight}
+              />
+            ))}
             {/* Unrevealed veiled affixes, last like in game (#693) */}
             {d.veiledSlots?.map((_, vi) => (
               <div key={`veiled-${vi}`} className="text-[10px] text-text-dim text-center">
-                Veiled Mod
+                {m.trade_veiled_mod()}
               </div>
             ))}
           </div>
@@ -378,12 +412,14 @@ export function ExpandedListing({ listing: l, itemClass, itemName, itemRarity }:
         {/* Status flags */}
         {(d.identified === false || d.corrupted || d.mirrored || d.sanctified) && (
           <div className="mt-1 pt-1 w-full flex flex-col gap-[2px]" style={MOD_SEPARATOR}>
-            {d.identified === false && <div className="text-[10px] text-[#ef5350] font-semibold">Unidentified</div>}
-            {d.mirrored && <div className="text-[10px] text-[#8787FE] font-semibold">Mirrored</div>}
-            {d.sanctified && <div className="text-[10px] text-[#e7b356] font-semibold">Sanctified</div>}
+            {d.identified === false && (
+              <div className="text-[10px] text-[#ef5350] font-semibold">{m.trade_unidentified()}</div>
+            )}
+            {d.mirrored && <div className="text-[10px] text-[#8787FE] font-semibold">{m.trade_mirrored()}</div>}
+            {d.sanctified && <div className="text-[10px] text-[#e7b356] font-semibold">{m.trade_sanctified()}</div>}
             {d.corrupted && (
               <div className="text-[10px] text-[#ef5350] font-semibold">
-                {d.twiceCorrupted ? 'Twice Corrupted' : 'Corrupted'}
+                {d.twiceCorrupted ? m.trade_twice_corrupted() : m.trade_corrupted()}
               </div>
             )}
           </div>
@@ -398,17 +434,28 @@ function SocketOverlay({
   sockets,
   itemClass,
   itemName,
+  hideBondedMods,
 }: {
-  sockets: SocketSpec[]
+  sockets: NonNullable<NonNullable<Listing['itemData']>['sockets']>
   itemClass: string
   itemName: string
+  hideBondedMods?: boolean
 }): JSX.Element | null {
   const poeVersion = usePoeVersion()
   const sz = 20,
     gap = 5
 
   if (poeVersion === 2) {
-    return <RuneSocketOverlayPoe2 count={sockets.length} itemClass={itemClass} itemName={itemName} sz={sz} gap={gap} />
+    return (
+      <RuneSocketOverlayPoe2
+        sockets={sockets}
+        hideBondedMods={hideBondedMods}
+        itemClass={itemClass}
+        itemName={itemName}
+        sz={sz}
+        gap={gap}
+      />
+    )
   }
 
   return <SocketOverlayPoe1 sockets={sockets} itemClass={itemClass} itemName={itemName} sz={sz} gap={gap} linkPx={5} />

@@ -10,15 +10,8 @@ import {
   registerDiagnosticProvider,
 } from './diagnostics'
 import { getPoeVersion } from './game-state'
-import { focusGameWindow, isTypingInOverlay, setOverlayVisibilityListener } from './overlay'
-import {
-  Key,
-  getLinuxGameDisplayModeStatus,
-  isNativeWayland,
-  isWaylandGameFocused,
-  platform,
-  readWaylandGameFocus,
-} from '@scalpel/platform'
+import { focusGameWindow, isOverOverlayPanel, isTypingInOverlay, setOverlayVisibilityListener } from './overlay'
+import { Key, platform } from '@scalpel/platform'
 import { advancedCopyTracker } from './trade/advanced-copy'
 import { hideFocusedOrAnyVisibleSecondaryOverlay, isAnyScalpelBrowserWindowFocused } from './windowing'
 import {
@@ -30,7 +23,7 @@ import {
 } from './wheel-click'
 export { setWheelClickEnabled, setWheelClickToggleKey }
 
-const { clipboard, input, shortcuts, traits, windowTracker } = platform()
+const { clipboard, cursor, input, shortcuts, traits, windowTracker } = platform()
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
@@ -64,10 +57,33 @@ let onTrigger: (() => void) | null = null
 let onPriceCheck: (() => void) | null = null
 let onEscape: (() => void) | null = null
 let hookStarted = false
+
+// A modifier+wheel burst fires dozens of events a second, and on a compositor
+// backend each pointer read is a blocking hyprctl spawn on the main thread.
+// One reading serves a burst: the pointer barely moves while scrolling.
+const WHEEL_POINTER_TTL_MS = 100
+let wheelPointer: { x: number; y: number } | null = null
+let wheelPointerAt = Number.NEGATIVE_INFINITY
+
+/** Where a wheel event happened, in tracker coordinates. libuiohook's X11
+ *  coordinates are relative to the first CRTC, which XWayland can move off the
+ *  origin when a monitor is re-enabled (#639), so compositor backends read the
+ *  compositor pointer -- and return null rather than trust shifted hook
+ *  coordinates when it can't be read. */
+function wheelPoint(e: { x: number; y: number }): { x: number; y: number } | null {
+  if (!traits.compositorFocus) return e
+  const now = Date.now()
+  if (now - wheelPointerAt >= WHEEL_POINTER_TTL_MS) {
+    wheelPointer = cursor.trackerPoint()
+    wheelPointerAt = now
+  }
+  return wheelPointer
+}
 let hookSuspended = false
 let injecting = false
 let stashScrollEnabled = false
 let stashScrollModifier: 'Ctrl' | 'Shift' | 'Alt' = 'Ctrl'
+let overlayZoomEnabled = false
 let lastHookStartError: string | null = null
 let lastHookStopError: string | null = null
 let hookResumeTimer: ReturnType<typeof setTimeout> | null = null
@@ -87,11 +103,19 @@ let lastEscapeFireAt = 0
 let escapeShortcutRegistered = false
 let overlayVisibleForEscape = false
 
-function matchesCombo(
-  e: { keycode: number; ctrlKey: boolean; shiftKey: boolean; altKey: boolean },
-  c: KeyCombo,
-): boolean {
-  return e.keycode === c.keycode && e.ctrlKey === c.ctrl && e.shiftKey === c.shift && e.altKey === c.alt
+/** The keycode the input hook reports for this combo's key right now. A
+ *  physically-bound key (Phys: token) is stored as its US-layout position, but
+ *  on Windows uiohook reports the active layout's virtual key, so the AZERTY
+ *  "²" key (Backquote position) arrives as Quote. Resolve through the layout. */
+function comboKeycode(c: KeyCombo): number {
+  return c.physical ? input.layoutKeycode(c.keycode) : c.keycode
+}
+
+function matchesCombo(e: HookKeyEvent, c: KeyCombo): boolean {
+  // CommandOrControl is Command on macOS; a literal Control binding stays Control.
+  const ctrl = traits.commandKey ? c.literalCtrl !== undefined : c.ctrl
+  if (traits.commandKey && e.metaKey !== (c.ctrl && c.literalCtrl !== 'only')) return false
+  return e.ctrlKey === ctrl && e.shiftKey === c.shift && e.altKey === c.alt && e.keycode === comboKeycode(c)
 }
 
 /** PoE2 binds W/A/S/D to movement, so a hotkey that shares one of those keys
@@ -102,160 +126,48 @@ function matchesCombo(
  *  Modifiers are left held - they don't move the character, they're tracked by
  *  heldModifiers, and the follow-up copy relies on them. Mirrors Exiled-
  *  Exchange-2's keepModKeys release. */
-/** Portal activations can still own the keyboard with modifiers held when the
- *  copy combo is injected. Release them first and let sendCtrlCToPoE await it.
- *  Only the regular-window backend needs this: layer-shell's native shortcut
- *  backend keeps its existing modifier tracking. */
-let pendingNativeHotkeyRelease: Promise<void> = Promise.resolve()
-
-function isRegularWindowBackend(): boolean {
-  // The neutral trait, not the backend id: host code must not know ids.
-  return platform().traits.windowLocal === true
-}
-
-/** Whether combos must go out as one `injectCombo` sequence: the injector
- *  cannot hold a modifier between calls (wtype), or a native-Wayland regular
- *  window must hand focus back to the game first. */
-function injectsWholeCombos(): boolean {
-  return !input.holdsKeys || (isNativeWayland() && isRegularWindowBackend())
-}
-
-/** Ctrl+letter combos used by chat/regex paste. */
-async function pasteCombo(key: number): Promise<void> {
-  if (injectsWholeCombos()) {
-    await input.injectCombo([Key.Ctrl, key])
-    return
-  }
-  input.keyToggle(Key.Ctrl, 'down')
-  input.keyTap(key)
-  input.keyToggle(Key.Ctrl, 'up')
-}
-
 function releaseHotkeyKey(combo: KeyCombo | null): void {
   if (!combo) return
-  if (isNativeWayland() && isRegularWindowBackend()) {
-    pendingNativeHotkeyRelease = (async () => {
-      if (combo.ctrl) {
-        input.keyToggle(Key.Ctrl, 'up')
-        if (Key.CtrlRight) input.keyToggle(Key.CtrlRight, 'up')
-      }
-      if (combo.shift) {
-        input.keyToggle(Key.Shift, 'up')
-        if (Key.ShiftRight) input.keyToggle(Key.ShiftRight, 'up')
-      }
-      if (combo.alt) {
-        input.keyToggle(Key.Alt, 'up')
-        if (Key.AltRight) input.keyToggle(Key.AltRight, 'up')
-      }
-      input.keyToggle(combo.keycode, 'up')
-    })().catch(() => {})
-    return
-  }
-  input.keyToggle(combo.keycode, 'up')
+  input.keyToggle(comboKeycode(combo), 'up')
 }
 
-type HotkeySource = 'globalShortcut' | 'uiohook'
-
-function recordHotkeyFire(
-  label: 'trigger' | 'price-check' | 'escape' | 'chat-command' | 'app-macro' | 'secondary-overlay',
-  source: HotkeySource,
-  accelerator: string | null,
-  accepted: boolean,
-  reason: string,
-): void {
-  recordMainBreadcrumb(() => {
-    // Only native Wayland has a compositor focus reader; elsewhere it would
-    // open the focus socket for nothing.
-    const wf = isNativeWayland() ? readWaylandGameFocus() : null
-    const gameMode = getLinuxGameDisplayModeStatus()
-    return (
-      `hotkey fired label=${label} source=${source} accelerator="${accelerator ?? '-'}" accepted=${accepted} reason=${reason} ` +
-      `focusAway=${focusAway} suspendDepth=${suspendDepth} injecting=${injecting} typing=${isTypingInOverlay()} ` +
-      `inputAllowed=${windowTracker.inputAllowed()} targetFocus=${windowTracker.targetHasFocus} ` +
-      `scalpelFocus=${isAnyScalpelBrowserWindowFocused()} gameMode=${gameMode.mode ?? '-'} ` +
-      `gameModeSource=${gameMode.source ?? '-'} waylandGame=${wf?.game ?? false} ` +
-      `waylandVariant=${wf?.variant ?? '-'} waylandMatch=${wf?.reason ?? '-'} ` +
-      `waylandTitle="${wf?.title ?? '-'}" waylandAppId="${wf?.appId ?? '-'}"`
-    )
-  }, 'debug')
-}
-
-function hotkeyBlockReason(escape: boolean): string | null {
-  if (injecting) return 'injecting'
-  if (isTypingInOverlay()) return 'typing-in-overlay'
-  if (!windowTracker.inputAllowed()) return 'input-context-inactive'
-  if (focusAway) return 'focus-away'
-  if (suspendDepth > 0) return 'suspended'
-  if (escape ? escapeContextIsActive() : hotkeyContextIsActive()) return null
-  return 'no-game-or-scalpel-focus'
-}
-
-function fireTrigger(source: HotkeySource = 'globalShortcut'): void {
-  const blocked = hotkeyBlockReason(false)
-  if (blocked) {
-    recordHotkeyFire('trigger', source, currentAccelerator, false, blocked)
-    return
-  }
+function fireTrigger(): void {
+  if (injecting || isTypingInOverlay() || !hotkeyContextIsActive()) return
   const now = Date.now()
-  if (now - lastTriggerFireAt < DEDUPE_MS) {
-    recordHotkeyFire('trigger', source, currentAccelerator, false, 'dedupe')
-    return
-  }
+  if (now - lastTriggerFireAt < DEDUPE_MS) return
   lastTriggerFireAt = now
   releaseHotkeyKey(triggerCombo)
   if (traits.compositorFocus && overlayVisibleForEscape && onEscape) {
-    recordHotkeyFire('trigger', source, currentAccelerator, true, 'escape-override')
     onEscape()
     return
   }
-  recordHotkeyFire('trigger', source, currentAccelerator, true, 'accepted')
   if (onTrigger) onTrigger()
 }
 
-function firePriceCheck(source: HotkeySource = 'globalShortcut'): void {
-  const blocked = hotkeyBlockReason(false)
-  if (blocked) {
-    recordHotkeyFire('price-check', source, priceCheckAccelerator, false, blocked)
-    return
-  }
+function firePriceCheck(): void {
+  if (injecting || isTypingInOverlay() || !hotkeyContextIsActive()) return
   const now = Date.now()
-  if (now - lastPriceCheckFireAt < DEDUPE_MS) {
-    recordHotkeyFire('price-check', source, priceCheckAccelerator, false, 'dedupe')
-    return
-  }
+  if (now - lastPriceCheckFireAt < DEDUPE_MS) return
   lastPriceCheckFireAt = now
   releaseHotkeyKey(priceCheckCombo)
   if (traits.compositorFocus && overlayVisibleForEscape && onEscape) {
-    recordHotkeyFire('price-check', source, priceCheckAccelerator, true, 'escape-override')
     onEscape()
     return
   }
-  recordHotkeyFire('price-check', source, priceCheckAccelerator, true, 'accepted')
   if (onPriceCheck) onPriceCheck()
 }
 
 /** Shared entry point for both Escape delivery paths (the globalShortcut
  *  registered by syncEscapeShortcut, and the uiohook fallback keydown branch
  *  below). Both can deliver for the same physical press - see DEDUPE_MS. */
-function fireEscape(source: HotkeySource = 'globalShortcut'): void {
-  const blocked = hotkeyBlockReason(true)
-  if (blocked) {
-    recordHotkeyFire('escape', source, 'Escape', false, blocked)
-    return
-  }
+function fireEscape(): void {
+  if (injecting || isTypingInOverlay() || !escapeContextIsActive()) return
   const now = Date.now()
-  if (now - lastEscapeFireAt < DEDUPE_MS) {
-    recordHotkeyFire('escape', source, 'Escape', false, 'dedupe')
-    return
-  }
+  if (now - lastEscapeFireAt < DEDUPE_MS) return
   lastEscapeFireAt = now
   // Secondary overlays (cheat sheets etc.) own Esc when visible - same
   // precedence as the existing uiohook branch.
-  if (hideFocusedOrAnyVisibleSecondaryOverlay()) {
-    recordHotkeyFire('escape', source, 'Escape', true, 'secondary-overlay')
-    return
-  }
-  recordHotkeyFire('escape', source, 'Escape', true, 'accepted')
+  if (hideFocusedOrAnyVisibleSecondaryOverlay()) return
   if (onEscape) onEscape()
 }
 
@@ -265,9 +177,9 @@ function fireEscape(source: HotkeySource = 'globalShortcut'): void {
  *  Safe to call from anywhere - it's a no-op when the desired state already
  *  matches the registered state. */
 function syncEscapeShortcut(): void {
-  // During a compositor focus handoff, the overlay can become visible before
-  // Electron reliably reports its BrowserWindow as focused. Keep Escape
-  // registered across that handoff; windowTracker.inputAllowed() in
+  // On Hyprland, activating the XWayland overlay takes focus away from PoE
+  // before Electron reliably reports the overlay BrowserWindow as focused.
+  // Keep Escape registered across that handoff; windowTracker.inputAllowed() in
   // escapeContextIsActive() still rejects delivery after leaving the gameplay
   // context or switching workspace.
   const ownsCompositorDialog = traits.compositorFocus && overlayVisibleForEscape
@@ -301,7 +213,7 @@ function syncEscapeShortcut(): void {
 // and price-check hotkeys already rely on. Electron-bindable accelerators keep
 // the globalShortcut-only path, so there is no double fire. Cleared on suspend
 // and rebuilt by resumeHotkeys via the set*() calls.
-type HookKeyEvent = { keycode: number; ctrlKey: boolean; shiftKey: boolean; altKey: boolean }
+type HookKeyEvent = { keycode: number; ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean }
 
 interface ActionBinding {
   combo: KeyCombo
@@ -333,60 +245,36 @@ function fireMatchingActionBindings(e: HookKeyEvent): void {
 // The action bodies below are shared by the globalShortcut callback (Electron-
 // bindable keys) and the uiohook binding (international/OEM keys) so the guards
 // stay identical across both delivery paths.
-function runChatCommand(
-  entry: ChatCommandConfig,
-  autoSubmit: boolean,
-  combo: KeyCombo | null,
-  accelerator?: string | null,
-  source: HotkeySource = 'globalShortcut',
-): void {
-  const blocked = hotkeyBlockReason(false)
-  if (blocked || !scopeAppliesTo(chatCommandEffectiveScope(entry), getPoeVersion())) {
-    recordHotkeyFire('chat-command', source, accelerator ?? null, false, blocked ?? 'scope-inactive')
+function runChatCommand(entry: ChatCommandConfig, autoSubmit: boolean, combo: KeyCombo | null): void {
+  if (
+    injecting ||
+    isTypingInOverlay() ||
+    !hotkeyContextIsActive() ||
+    !scopeAppliesTo(chatCommandEffectiveScope(entry), getPoeVersion())
+  )
     return
-  }
   releaseHotkeyKey(combo)
-  recordHotkeyFire('chat-command', source, accelerator ?? null, true, 'accepted')
   // Fire-and-forget: a paste that never got focus (or the clipboard) rejects
   // rather than injecting, and that is a diagnostic, not a crash.
   sendChatCommand(entry.command, autoSubmit).catch((e) => recordMainDiagnostic('chat-command', e))
 }
 
-function runAppMacro(
-  entry: AppMacroConfig,
-  combo: KeyCombo | null,
-  accelerator?: string | null,
-  source: HotkeySource = 'globalShortcut',
-): void {
-  const blocked = hotkeyBlockReason(false)
-  if (blocked || !onAppMacro || !scopeAppliesTo(appMacroEffectiveScope(entry), getPoeVersion())) {
-    recordHotkeyFire(
-      'app-macro',
-      source,
-      accelerator ?? null,
-      false,
-      blocked ?? (!onAppMacro ? 'no-handler' : 'scope-inactive'),
-    )
+function runAppMacro(entry: AppMacroConfig, combo: KeyCombo | null): void {
+  if (
+    injecting ||
+    isTypingInOverlay() ||
+    !onAppMacro ||
+    !hotkeyContextIsActive() ||
+    !scopeAppliesTo(appMacroEffectiveScope(entry), getPoeVersion())
+  )
     return
-  }
   releaseHotkeyKey(combo)
-  recordHotkeyFire('app-macro', source, accelerator ?? null, true, 'accepted')
   onAppMacro(entry.action, entry.tag, entry.presetId)
 }
 
-function runSecondaryOverlay(
-  handler: () => void,
-  combo: KeyCombo | null,
-  accelerator?: string | null,
-  source: HotkeySource = 'globalShortcut',
-): void {
-  const blocked = hotkeyBlockReason(false)
-  if (blocked) {
-    recordHotkeyFire('secondary-overlay', source, accelerator ?? null, false, blocked)
-    return
-  }
+function runSecondaryOverlay(handler: () => void, combo: KeyCombo | null): void {
+  if (isTypingInOverlay() || !hotkeyContextIsActive()) return
   releaseHotkeyKey(combo)
-  recordHotkeyFire('secondary-overlay', source, accelerator ?? null, true, 'accepted')
   handler()
 }
 
@@ -426,13 +314,13 @@ export function startHotkeyListener(handler: () => void): void {
       // unfocused, etc.). fireEscape() dedupes double-delivery and holds the
       // secondary-overlay precedence + PoE/overlay focus gate.
       if (e.keycode === Key.Escape) {
-        fireEscape('uiohook')
+        fireEscape()
       }
       // Trigger + price-check also use uIOhook so bindings still work when
       // globalShortcut cannot deliver. Their shared fire functions enforce the
       // same foreground-context rule as the Electron callbacks.
-      if (triggerCombo && matchesCombo(e, triggerCombo)) fireTrigger('uiohook')
-      if (priceCheckCombo && matchesCombo(e, priceCheckCombo)) firePriceCheck('uiohook')
+      if (triggerCombo && matchesCombo(e, triggerCombo)) fireTrigger()
+      if (priceCheckCombo && matchesCombo(e, priceCheckCombo)) firePriceCheck()
       // Chat commands / app macros / secondary overlays bound to international or
       // OEM keys globalShortcut cannot register (see ActionBinding above).
       fireMatchingActionBindings(e)
@@ -453,8 +341,13 @@ export function startHotkeyListener(handler: () => void): void {
       const tb = windowTracker.targetBounds
       if (!tb?.width) return
       // Only act when cursor is inside the PoE window but outside the stash grid area
-      if (e.x < tb.x || e.x > tb.x + tb.width || e.y < tb.y || e.y > tb.y + tb.height) return
-      if (isStashGridArea(e.x, e.y, tb)) return
+      const point = wheelPoint(e)
+      if (!point) return
+      const { x, y } = point
+      if (x < tb.x || x > tb.x + tb.width || y < tb.y || y > tb.y + tb.height) return
+      if (isStashGridArea(x, y, tb)) return
+      // The panel zooms on this wheel instead.
+      if (overlayZoomEnabled && isOverOverlayPanel(x, y)) return
       if (e.rotation > 0) {
         input.keyTap(Key.ArrowRight)
       } else if (e.rotation < 0) {
@@ -572,30 +465,24 @@ function applySuspendTransition(wasSuspended: boolean, rearmReason: string): voi
 
 /** Authorize gameplay hotkeys only while focus remains within the attached game
  *  or one of Scalpel's gameplay overlays. Registration follows the same focus
- *  lifecycle, and this dispatch-time check closes uIOhook and transition races.
- *  Wayland focus comes from the platform's toplevel tracker because the portal
- *  is global and does not tell us which window has focus. */
+ *  lifecycle, and this dispatch-time check closes uIOhook and transition races. */
 function hotkeyContextIsActive(): boolean {
   return (
     windowTracker.inputAllowed() &&
     !hotkeysAreSuspended() &&
-    (windowTracker.targetHasFocus || isAnyScalpelBrowserWindowFocused() || isWaylandGameFocused())
+    (windowTracker.targetHasFocus || isAnyScalpelBrowserWindowFocused())
   )
 }
 
-/** Escape must remain usable during a compositor's game -> overlay focus
+/** Escape must remain usable during Hyprland's PoE -> XWayland overlay focus
  * handoff. Electron can report neither window focused until the first pointer
- * interaction, while the compositor already considers the visible overlay part
- * of the active game context. Other hotkeys retain the stricter focus gate.
- * Wayland focus is included for the same reason as gameplay hotkeys. */
+ * interaction, while Hyprland already considers the visible overlay part of
+ * the active game context. Other hotkeys retain the stricter focus gate. */
 function escapeContextIsActive(): boolean {
   return (
     windowTracker.inputAllowed() &&
     !hotkeysAreSuspended() &&
-    (windowTracker.targetHasFocus ||
-      isAnyScalpelBrowserWindowFocused() ||
-      traits.compositorFocus ||
-      isWaylandGameFocused())
+    (windowTracker.targetHasFocus || isAnyScalpelBrowserWindowFocused() || traits.compositorFocus)
   )
 }
 
@@ -724,16 +611,11 @@ export function refreshScopedHotkeys(reason?: string): void {
     const combo = parseAccelerator(c.hotkey)
     // International/OEM keys can't go through globalShortcut; match them via uiohook.
     if (!isElectronRegisterable(c.hotkey)) {
-      if (combo)
-        chatActionBindings.push({
-          combo,
-          lastFireAt: 0,
-          fire: () => runChatCommand(c, autoSubmit, combo, c.hotkey, 'uiohook'),
-        })
+      if (combo) chatActionBindings.push({ combo, lastFireAt: 0, fire: () => runChatCommand(c, autoSubmit, combo) })
       continue
     }
     try {
-      if (shortcuts.register(c.hotkey, () => runChatCommand(c, autoSubmit, combo, c.hotkey, 'globalShortcut'))) {
+      if (shortcuts.register(c.hotkey, () => runChatCommand(c, autoSubmit, combo))) {
         registeredChatAccelerators.push(c.hotkey)
       } else {
         recordScopedRegistrationFailure('chat-command', c.hotkey)
@@ -753,12 +635,11 @@ export function refreshScopedHotkeys(reason?: string): void {
     const combo = parseAccelerator(m.hotkey)
     // International/OEM keys can't go through globalShortcut; match them via uiohook.
     if (!isElectronRegisterable(m.hotkey)) {
-      if (combo)
-        macroActionBindings.push({ combo, lastFireAt: 0, fire: () => runAppMacro(m, combo, m.hotkey, 'uiohook') })
+      if (combo) macroActionBindings.push({ combo, lastFireAt: 0, fire: () => runAppMacro(m, combo) })
       continue
     }
     try {
-      if (shortcuts.register(m.hotkey, () => runAppMacro(m, combo, m.hotkey, 'globalShortcut'))) {
+      if (shortcuts.register(m.hotkey, () => runAppMacro(m, combo))) {
         appMacroAccelerators.push(m.hotkey)
       } else {
         recordScopedRegistrationFailure('app-macro', m.hotkey)
@@ -810,16 +691,11 @@ export function setSecondaryOverlayHotkeys(hotkeys: OverlayHotkey[]): void {
     const combo = parseAccelerator(accelerator)
     // International/OEM keys can't go through globalShortcut; match them via uiohook.
     if (!isElectronRegisterable(accelerator)) {
-      if (combo)
-        overlayActionBindings.push({
-          combo,
-          lastFireAt: 0,
-          fire: () => runSecondaryOverlay(handler, combo, accelerator, 'uiohook'),
-        })
+      if (combo) overlayActionBindings.push({ combo, lastFireAt: 0, fire: () => runSecondaryOverlay(handler, combo) })
       continue
     }
     try {
-      if (shortcuts.register(accelerator, () => runSecondaryOverlay(handler, combo, accelerator, 'globalShortcut'))) {
+      if (shortcuts.register(accelerator, () => runSecondaryOverlay(handler, combo))) {
         registeredOverlayAccelerators.push(accelerator)
       }
     } catch (e) {
@@ -853,8 +729,10 @@ const FOCUS_POLL_MS = 10
  *  after SendInput returns - parsing a reloaded filter alone hitches it past
  *  several frames. Hand the clipboard back too early and the game pastes the
  *  user's own content instead, which the trailing Enter then broadcasts to
- *  chat. 250ms covers a reload hitch; the borrow watchdog covers the rest. */
-const CLIPBOARD_HOLD_MS = 250
+ *  chat. 250ms covers a reload hitch; the borrow watchdog covers the rest. The
+ *  macOS client reads it up to 95ms after Cmd+V when idle, and has taken more
+ *  than 150ms, so it gets a wider margin. */
+const clipboardHoldMs = (): number => (traits.commandKey ? 1000 : 250)
 /** Keys are out and the chat window has closed - let the next flow start. */
 const PASTE_SETTLE_MS = 50
 const CLIPBOARD_WRITE_TRIES = 3
@@ -870,15 +748,6 @@ const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)
  *  hotkey (see hotkeyContextIsActive). */
 async function awaitGameFocus(): Promise<void> {
   if (!windowTracker.inputAllowed()) throw new Error('Game workspace is inactive - input not sent')
-  if (isNativeWayland() && isRegularWindowBackend()) {
-    if (readWaylandGameFocus()?.game) return
-    focusGameWindow()
-    for (let waited = 0; waited < FOCUS_WAIT_MS; waited += FOCUS_POLL_MS) {
-      await wait(FOCUS_POLL_MS)
-      if (readWaylandGameFocus()?.game) return
-    }
-    throw new Error('PoE did not take focus - input not sent')
-  }
   if (windowTracker.targetHasFocus) return
   focusGameWindow()
   for (let waited = 0; waited < FOCUS_WAIT_MS; waited += FOCUS_POLL_MS) {
@@ -903,6 +772,30 @@ async function writeChatText(text: string): Promise<void> {
     await wait(CLIPBOARD_WRITE_RETRY_MS)
   }
   throw new Error('clipboard write did not land - chat command not sent')
+}
+
+/** Paste into the focused text field. The macOS client pastes with Command, even
+ *  though its other shortcuts, item copy included, use Control. */
+function pressPaste(): void {
+  const modifier = traits.commandKey ? Key.Meta : Key.Ctrl
+  input.keyToggle(modifier, 'down')
+  input.keyTap(Key.V)
+  input.keyToggle(modifier, 'up')
+}
+
+/** Select whatever is already in the chat input. The macOS client has no
+ *  select-all shortcut: neither Ctrl+A nor Cmd+A does anything there. */
+function selectChatText(): void {
+  if (traits.commandKey) {
+    input.keyTap(Key.End)
+    input.keyToggle(Key.Shift, 'down')
+    input.keyTap(Key.Home)
+    input.keyToggle(Key.Shift, 'up')
+    return
+  }
+  input.keyToggle(Key.Ctrl, 'down')
+  input.keyTap(Key.A)
+  input.keyToggle(Key.Ctrl, 'up')
 }
 
 /**
@@ -956,9 +849,7 @@ async function pasteToPoEChat(text: string, submit: boolean): Promise<void> {
         input.keyTap(Key.Enter)
         // PoE auto-clears the input when the text starts with a chat-prefix char
         if (!AUTO_CLEAR.includes(text[0])) {
-          input.keyToggle(Key.Ctrl, 'down')
-          input.keyTap(Key.A)
-          input.keyToggle(Key.Ctrl, 'up')
+          selectChatText()
         }
       }
     }
@@ -970,7 +861,7 @@ async function pasteToPoEChat(text: string, submit: boolean): Promise<void> {
     // opens and closes in a single frame, preventing visible flash
     openChat()
 
-    await pasteCombo(Key.V)
+    pressPaste()
 
     if (submit) {
       input.keyTap(Key.Enter)
@@ -987,7 +878,7 @@ async function pasteToPoEChat(text: string, submit: boolean): Promise<void> {
   // the command outlives a client hitch without holding up the caller (a filter
   // switch pastes twice). Overlapping borrows nest, so a flow that starts
   // inside the hold still restores correctly.
-  setTimeout(restoreClip, CLIPBOARD_HOLD_MS).unref?.()
+  setTimeout(restoreClip, clipboardHoldMs()).unref?.()
 
   // Re-register hotkeys once the keys are out
   await wait(PASTE_SETTLE_MS)
@@ -1037,8 +928,10 @@ export async function pasteRegexToPoESearch(regex: string): Promise<void> {
     await writeChatText(regex)
 
     injecting = true
-    await pasteCombo(Key.F)
-    await pasteCombo(Key.V)
+    input.keyToggle(Key.Ctrl, 'down')
+    input.keyTap(Key.F)
+    input.keyToggle(Key.Ctrl, 'up')
+    pressPaste()
   } catch (e) {
     restoreClip()
     regexPasteLocked = false
@@ -1048,7 +941,7 @@ export async function pasteRegexToPoESearch(regex: string): Promise<void> {
     throw e
   }
 
-  setTimeout(restoreClip, CLIPBOARD_HOLD_MS).unref?.()
+  setTimeout(restoreClip, clipboardHoldMs()).unref?.()
   await wait(PASTE_SETTLE_MS)
   regexPasteLocked = false
   injecting = false
@@ -1058,12 +951,19 @@ export async function pasteRegexToPoESearch(regex: string): Promise<void> {
 /** Track physically held modifier keys (ignores synthetic key events during injection where the hook sees them) */
 const heldModifiers = { ctrl: 0 as number, shift: 0 as number, alt: 0 as number }
 
+/** Whether `keycode` fills the `ctrl` slot above: Command on macOS, where
+ *  Scalpel's own hotkeys use it. */
+function isPrimaryKey(keycode: number): boolean {
+  if (traits.commandKey) return keycode === Key.Meta || keycode === Key.MetaRight
+  return keycode === Key.Ctrl || keycode === Key.CtrlRight
+}
+
 function initModifierTracking(): void {
   input.on(
     'keydown',
     guardNativeListener('keydown-modifiers', (e) => {
       if (injecting && input.seesInjectedKeys) return
-      if (e.keycode === Key.Ctrl || e.keycode === Key.CtrlRight) heldModifiers.ctrl = e.keycode
+      if (isPrimaryKey(e.keycode)) heldModifiers.ctrl = e.keycode
       if (e.keycode === Key.Shift || e.keycode === Key.ShiftRight) heldModifiers.shift = e.keycode
       if (e.keycode === Key.Alt || e.keycode === Key.AltRight) heldModifiers.alt = e.keycode
     }),
@@ -1072,7 +972,7 @@ function initModifierTracking(): void {
     'keyup',
     guardNativeListener('keyup', (e) => {
       if (injecting && input.seesInjectedKeys) return
-      if (e.keycode === Key.Ctrl || e.keycode === Key.CtrlRight) heldModifiers.ctrl = 0
+      if (isPrimaryKey(e.keycode)) heldModifiers.ctrl = 0
       if (e.keycode === Key.Shift || e.keycode === Key.ShiftRight) heldModifiers.shift = 0
       if (e.keycode === Key.Alt || e.keycode === Key.AltRight) heldModifiers.alt = 0
     }),
@@ -1084,6 +984,9 @@ type ModSnapshot = { ctrl: number; shift: number; alt: number }
 /** Re-press the exact modifier keys from a snapshot (using the correct
  *  left/right variant), skipping keys the user has since released. */
 function restoreModifiers(snapshot: ModSnapshot): void {
+  // An injected press on macOS stays part of every later injected key until an
+  // injected release, and the user's own release never sends one.
+  if (traits.commandKey) return
   const prevInjecting = injecting
   injecting = true
   for (const key of [snapshot.ctrl, snapshot.shift, snapshot.alt]) {
@@ -1118,6 +1021,12 @@ export function stopHotkeyListener(): void {
 
 export function setStashScrollEnabled(enabled: boolean): void {
   stashScrollEnabled = enabled
+}
+
+/** Content zoom comes with the resizable overlay. While it's off, the wheel over
+ *  the panel still flips stash tabs. */
+export function setOverlayZoomEnabled(enabled: boolean): void {
+  overlayZoomEnabled = enabled
 }
 
 export function setStashScrollModifier(modifier: 'Ctrl' | 'Shift' | 'Alt'): void {
@@ -1238,33 +1147,14 @@ function releaseCKeyedRegistrationsForInjection(): (() => void) | null {
  */
 export async function sendCtrlCToPoE(opts?: { withAlt?: boolean }): Promise<void> {
   if (!windowTracker.inputAllowed()) return
-
-  if (injectsWholeCombos()) {
-    const restore = releaseCKeyedRegistrationsForInjection()
-    injecting = true
-    try {
-      await pendingNativeHotkeyRelease
-      pendingNativeHotkeyRelease = Promise.resolve()
-      await wait(50)
-      await awaitGameFocus()
-      // One coherent combo handed to the OS as a single sequence. wtype cannot
-      // hold a modifier across separate process invocations, so pressing Ctrl
-      // and tapping C in separate calls silently produced a bare "c".
-      await input.injectCombo(opts?.withAlt === true ? [Key.Ctrl, Key.Alt, Key.C] : [Key.Ctrl, Key.C])
-    } finally {
-      injecting = false
-      restore?.()
-    }
-    return
-  }
-
   injecting = true
   const restoreCKeyedRegistrations = releaseCKeyedRegistrationsForInjection()
 
   // Instead of releasing all user modifiers (racy to restore), piggyback on
   // whatever the user already holds and only add what's missing.
-  const needCtrl = !heldModifiers.ctrl
-  const needAlt = opts?.withAlt === true && !heldModifiers.alt
+  // macOS injected keys never include held modifiers, so there they are always added.
+  const needCtrl = traits.commandKey || !heldModifiers.ctrl
+  const needAlt = opts?.withAlt === true && (traits.commandKey || !heldModifiers.alt)
 
   try {
     // Temporarily release Shift if held. PoE2 ignores the copy when Shift is still
@@ -1297,7 +1187,8 @@ export async function sendCtrlCToPoE(opts?: { withAlt?: boolean }): Promise<void
         if (needAlt) input.keyToggle(Key.Alt, 'up')
         if (needCtrl) input.keyToggle(Key.Ctrl, 'up')
         // Re-press Shift immediately if it was held, and still is
-        if (heldShift && input.physicallyHeld(heldShift) !== false) input.keyToggle(heldShift, 'down')
+        if (heldShift && !traits.commandKey && input.physicallyHeld(heldShift) !== false)
+          input.keyToggle(heldShift, 'down')
       }, 10)
       setTimeout(() => {
         injecting = false
@@ -1316,6 +1207,7 @@ function getHotkeyDiagnostics(): Record<string, unknown> {
     game: getPoeVersion(),
     hookStarted,
     hookSuspended,
+    mousePolled: input.mousePolled(),
     focusAway,
     suspendDepth,
     hotkeysSuspended: hotkeysAreSuspended(),

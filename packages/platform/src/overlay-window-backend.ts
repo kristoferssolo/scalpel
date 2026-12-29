@@ -1,30 +1,112 @@
 import { type BrowserWindow, screen } from 'electron'
 import { OVERLAY_WINDOW_OPTS, OverlayController } from 'electron-overlay-window'
-import { reportLinuxGameDisplayMode } from './linux/common/game-display-mode'
-import { activeWindowHandoff } from './linux/common/x11-xwayland/active-window'
-import { x11ScreenDip } from './linux/common/x11-xwayland/dip'
-import { linkX11Transient } from './linux/common/x11-xwayland/transient'
-import { windowsScreenDip } from './ms-windows/dip'
-import { warpWindowsCursorTo } from './ms-windows/cursor'
-import type { Backend, WindowTracker } from './types'
 import { controllerTracker } from './common/controller'
+import type { Backend, WindowTracker } from './types'
 import { captureElectronGame } from './common/electron-capture'
+import { adoptMacOverlay, focusMacGame, trackContentBounds } from './macos/native'
 import { electronGameWindowSource } from './common/electron-window-source'
-import { identityScreenDip, type ScreenDip } from './common/screen-dip'
+import { warpWindowsCursorTo } from './ms-windows/cursor'
+import { activeWindowHandoff } from './linux/common/x11-xwayland/active-window'
+import { linkX11Transient } from './linux/common/x11-xwayland/transient'
 
-/** Electron-capture overlay backends: the native tracker with per-OS DIP/cursor. */
-export type OverlayWindowBackendId = 'windows' | 'macos' | 'x11'
+/** Game bounds in Electron DIP from the native tracker's physical bounds. */
+function gameBounds(id: OverlayWindowBackendId, win: BrowserWindow | null): Electron.Rectangle | null {
+  const tb = OverlayController.targetBounds
+  if (!tb || tb.width <= 0 || tb.height <= 0) return null
+  if (id === 'windows') return screen.screenToDipRect(win, tb)
+  if (id !== 'x11') return { x: tb.x, y: tb.y, width: tb.width, height: tb.height }
+  // Electron 32 exposes neither screenToDipPoint nor screenToDipRect on Linux.
+  // Match the native overlay tracker's Linux conversion so secondary windows
+  // and cursor hit testing use the same DIP rectangle as the main overlay.
+  const display = screen.getDisplayNearestPoint({ x: tb.x, y: tb.y })
+  const scaleFactor = display.scaleFactor || 1
+  return {
+    x: Math.round(tb.x / scaleFactor),
+    y: Math.round(tb.y / scaleFactor),
+    width: Math.round(tb.width / scaleFactor),
+    height: Math.round(tb.height / scaleFactor),
+  }
+}
+
+const WLROOTS_WATCH_MS = 150
 
 /** Native X11 focus requests followed by the `_NET_ACTIVE_WINDOW` handoff that
- *  lets the overlay take clicks from a fullscreen Wine game. */
-function x11FocusHandoff(): Pick<WindowTracker, 'attach' | 'setTargetTitles' | 'activateOverlay' | 'focusTarget'> {
+ *  lets the overlay take clicks from a fullscreen Wine game. On wlroots, skip
+ *  native `xcb_set_input_focus` so the XWM does not bounce focus back and fire
+ *  an Electron blur that hides the overlay; publishing `_NET_ACTIVE_WINDOW`
+ *  alone releases Wine's fullscreen pointer grab. */
+function x11FocusHandoff(): Pick<
+  WindowTracker,
+  'attach' | 'setTargetTitles' | 'activateOverlay' | 'focusTarget' | 'overlayActive'
+> {
   const handoff = activeWindowHandoff()
+  let overlayWin: BrowserWindow | null = null
   let overlay = 0
   let gameTitles: string[] = []
+  let wlrootsHandoff = false
+  let watchTimer: ReturnType<typeof setInterval> | null = null
+  let detachHooked = false
+
+  const stopWatch = () => {
+    if (!watchTimer) return
+    clearInterval(watchTimer)
+    watchTimer = null
+  }
+
+  const pollWlrootsHandoff = () => {
+    let stillActive = false
+    try {
+      stillActive = handoff.ownsActiveWindow()
+    } catch {
+      stillActive = false
+    }
+    if (stillActive) return
+    wlrootsHandoff = false
+    stopWatch()
+    // On wlroots the overlay never held X input focus, so switching to another
+    // app fires neither an Electron blur nor a second tracker blur while
+    // `targetHasFocus` was already false. Hide once the WM leaves the game.
+    if (!OverlayController.targetHasFocus && overlayWin && !overlayWin.isDestroyed()) {
+      overlayWin.hide()
+    }
+  }
+
+  const startWatch = () => {
+    if (watchTimer) return
+    watchTimer = setInterval(pollWlrootsHandoff, WLROOTS_WATCH_MS)
+    watchTimer.unref?.()
+  }
+
   return {
+    overlayActive: () => {
+      if (!wlrootsHandoff) return false
+      try {
+        if (handoff.ownsActiveWindow()) return true
+      } catch {}
+      wlrootsHandoff = false
+      stopWatch()
+      return false
+    },
     attach: (win, titles) => {
+      overlayWin = win
       overlay = win.getNativeWindowHandle().readUInt32LE(0)
       gameTitles = titles
+      win.once?.('closed', () => {
+        wlrootsHandoff = false
+        stopWatch()
+      })
+      if (!detachHooked) {
+        detachHooked = true
+        // Clear any wlroots handoff before OverlayController's own detach
+        // listener calls hide(), so the hide is not suppressed.
+        OverlayController.events?.prependListener?.('detach', () => {
+          wlrootsHandoff = false
+          stopWatch()
+          try {
+            handoff.toGame()
+          } catch {}
+        })
+      }
       OverlayController.attachByTitles(win, titles)
     },
     setTargetTitles: (titles) => {
@@ -32,6 +114,24 @@ function x11FocusHandoff(): Pick<WindowTracker, 'attach' | 'setTargetTitles' | '
       OverlayController.setTargetTitles(titles)
     },
     activateOverlay: () => {
+      let wlroots = false
+      try {
+        wlroots = handoff.isWlroots()
+      } catch {
+        // Keep the standard native focus path when the X11 binding is unavailable.
+      }
+      if (wlroots) {
+        if (overlayWin && !overlayWin.isDestroyed()) overlayWin.setIgnoreMouseEvents(false)
+        try {
+          if (overlay && handoff.toOverlay(overlay, gameTitles)) {
+            wlrootsHandoff = true
+            startWatch()
+          }
+        } catch {
+          // Keep click-through disabled if the X11 binding is unavailable.
+        }
+        return
+      }
       OverlayController.activateOverlay()
       try {
         if (overlay) handoff.toOverlay(overlay, gameTitles)
@@ -40,7 +140,14 @@ function x11FocusHandoff(): Pick<WindowTracker, 'attach' | 'setTargetTitles' | '
       }
     },
     focusTarget: () => {
-      OverlayController.focusTarget()
+      const wasWlroots = wlrootsHandoff
+      wlrootsHandoff = false
+      stopWatch()
+      if (wasWlroots) {
+        if (overlayWin && !overlayWin.isDestroyed()) overlayWin.setIgnoreMouseEvents(true)
+      } else {
+        OverlayController.focusTarget()
+      }
       try {
         handoff.toGame()
       } catch {
@@ -50,47 +157,33 @@ function x11FocusHandoff(): Pick<WindowTracker, 'attach' | 'setTargetTitles' | '
   }
 }
 
-/** electron-overlay-window's native tracker with Electron capture. OS-only
- *  details are supplied by the per-OS modules so this shared backend has no
- *  platform API of its own. Cursor warping is implemented on Windows only. */
-export function createOverlayWindowBackend(id: OverlayWindowBackendId): Backend {
-  const dip: ScreenDip = id === 'windows' ? windowsScreenDip : id === 'x11' ? x11ScreenDip : identityScreenDip
-
-  const windowTracker = controllerTracker({
-    gameBounds: (win: BrowserWindow | null = null) => {
-      const tb = OverlayController.targetBounds
-      if (!tb || tb.width <= 0 || tb.height <= 0) return null
-      return dip.rect(tb, win)
-    },
-    attach: (win, titles) => OverlayController.attachByTitles(win, titles),
-    focusOverlay: (win) => win.focus(),
-    inputAllowed: () => true,
-    overlayWindowOptions: () => ({ ...OVERLAY_WINDOW_OPTS }),
-    adoptOverlay: () => {},
-    beforeOverlayShow: (win, gameTitle) => {
-      if (id !== 'x11') return
-      try {
-        linkX11Transient(win.getNativeWindowHandle(), gameTitle)
-      } catch {
-        // Keep the overlay usable if the native X11 backend is unavailable.
-      }
-    },
-    ...(id === 'x11' ? x11FocusHandoff() : {}),
-  })
-
-  if (id === 'x11') {
-    // The native X11 tracker only sees X11/XWayland game windows, so an attach
-    // is a reliable "game mode=x11" signal. Report it here in the platform
-    // package; app code stays backend-agnostic and the state module dedupes it.
-    windowTracker.events.on('attach', () => reportLinuxGameDisplayMode('x11', 'x11-geometry'))
-  }
-
+/** Overlays as non-activating panels: they take clicks and typing while the game
+ *  stays the active app, and can be shown over a fullscreen game. */
+function macOverlay(): Pick<
+  WindowTracker,
+  'attach' | 'overlayWindowOptions' | 'adoptOverlay' | 'focusOverlay' | 'focusTarget'
+> {
   return {
-    traits: { compositorFocus: false },
-    capture: {
-      captureGame: (opts) => captureElectronGame(opts, dip),
-      gameWindowSource: electronGameWindowSource,
+    attach: (win, titles) => {
+      trackContentBounds()
+      OverlayController.attachByTitles(win, titles)
     },
+    overlayWindowOptions: () => ({ ...OVERLAY_WINDOW_OPTS, type: 'panel' }),
+    adoptOverlay: adoptMacOverlay,
+    focusOverlay: (win) => win.focus(),
+    focusTarget: focusMacGame,
+  }
+}
+
+/** Electron-capture overlay backends: the native tracker with per-OS DIP/cursor. */
+export type OverlayWindowBackendId = 'windows' | 'macos' | 'x11'
+
+/** electron-overlay-window's native tracker with Electron capture. Cursor
+ *  warping is implemented on Windows only. */
+export function createOverlayWindowBackend(id: OverlayWindowBackendId): Backend {
+  return {
+    traits: { compositorFocus: false, dipCoordinates: id === 'macos', commandKey: id === 'macos' },
+    capture: { captureGame: captureElectronGame, gameWindowSource: electronGameWindowSource },
     cursor: {
       screenPoint: () => screen.getCursorScreenPoint(),
       trackerPoint: () => null,
@@ -98,6 +191,23 @@ export function createOverlayWindowBackend(id: OverlayWindowBackendId): Backend 
         if (id === 'windows') warpWindowsCursorTo(point)
       },
     },
-    windowTracker,
+    windowTracker: controllerTracker({
+      gameBounds: (win = null) => gameBounds(id, win),
+      attach: (win, titles) => OverlayController.attachByTitles(win, titles),
+      focusOverlay: (win) => win.focus(),
+      inputAllowed: () => true,
+      overlayWindowOptions: () => ({ ...OVERLAY_WINDOW_OPTS }),
+      adoptOverlay: () => {},
+      beforeOverlayShow: (win, gameTitle) => {
+        if (id !== 'x11') return
+        try {
+          linkX11Transient(win.getNativeWindowHandle(), gameTitle)
+        } catch {
+          // Keep the overlay usable if the native X11 backend is unavailable.
+        }
+      },
+      ...(id === 'x11' ? x11FocusHandoff() : {}),
+      ...(id === 'macos' ? macOverlay() : {}),
+    }),
   }
 }

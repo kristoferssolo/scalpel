@@ -95,27 +95,20 @@ function cleanBaseType(
         if (match) return match
       }
     }
+    // Peel the affix names parsed from the advanced-mod headers
+    // ({ Prefix Modifier "Sanguine" }, { Suffix Modifier "of the Troll" }). These
+    // are exact, and must go before the scan below: a suffix can contain a real
+    // item name ("Expedition Tablet of Verisium"), which the scan would return.
+    let stripped = clean
+    if (affixNames?.prefix) {
+      stripped = stripped.replace(new RegExp(`^${escapeRegex(affixNames.prefix)}\\s+`, 'i'), '')
+    }
+    if (affixNames?.suffix) {
+      stripped = stripped.replace(new RegExp(`\\s+${escapeRegex(affixNames.suffix)}$`, 'i'), '')
+    }
     // Then any base type seen in the loaded filter (covers PoE2 bases the
     // shipped item-classes data doesn't enumerate yet).
-    const knownMatch = findBaseInName(clean, getKnownBaseTypes())
-    if (knownMatch) return knownMatch
-    // Last resort: peel the affix names parsed from the advanced-mod headers
-    // ({ Prefix Modifier "Sanguine" }, { Suffix Modifier "of the Troll" }).
-    // This is exact (the names come from the clipboard, not a regex guess),
-    // so it works for any base even if our static base list is missing it.
-    if (affixNames) {
-      let stripped = clean
-      if (affixNames.prefix) {
-        const re = new RegExp(`^${escapeRegex(affixNames.prefix)}\\s+`, 'i')
-        stripped = stripped.replace(re, '')
-      }
-      if (affixNames.suffix) {
-        const re = new RegExp(`\\s+${escapeRegex(affixNames.suffix)}$`, 'i')
-        stripped = stripped.replace(re, '')
-      }
-      if (stripped !== clean) return stripped
-    }
-    return clean
+    return findBaseInName(stripped, getKnownBaseTypes()) ?? stripped
   }
   return clean
 }
@@ -221,17 +214,30 @@ export function parseItemText(rawText: string): PoeItem | null {
   const itemClassLine = headerLines.find((l) => l.startsWith('Item Class:'))
   const rarityLine = headerLines.find((l) => l.startsWith('Rarity:'))
 
-  if (!itemClassLine) return null
+  // A gem copied from the PoE2 Skills panel (a socketed meta gem like Cast on
+  // Elemental Ailment) prints no Item Class line, only "Rarity: Gem". Infer the
+  // class from the tag line so the copy still parses instead of opening blank.
+  const inferredGemClass =
+    !itemClassLine && rarityLine === 'Rarity: Gem'
+      ? (sections[1] ?? '')
+          .split('\n')[0]
+          .split(',')
+          .some((t) => t.trim() === 'Support')
+        ? 'Support Gems'
+        : 'Skill Gems'
+      : null
+
+  if (!itemClassLine && !inferredGemClass) return null
 
   // Normalize variant class names to canonical forms
-  const rawItemClass = itemClassLine.replace('Item Class:', '').trim()
+  const rawItemClass = inferredGemClass ?? itemClassLine!.replace('Item Class:', '').trim()
   const itemClass = rawItemClass === 'DivinationCard' ? 'Divination Cards' : rawItemClass
   // 3.30 Viscera print no Rarity line at all: the name follows the class line
   // directly. Trade lists them as rarity Normal, so that is what they parse as.
   const rarity = (rarityLine ? rarityLine.replace('Rarity:', '').trim() : 'Normal') as ItemRarity
 
   // Name and base type follow rarity
-  const afterRarity = headerLines.slice(headerLines.indexOf(rarityLine ?? itemClassLine) + 1)
+  const afterRarity = headerLines.slice(headerLines.indexOf((rarityLine ?? itemClassLine)!) + 1)
   const name = afterRarity[0] ?? ''
   // PoE2 uncut gems inline the gem level in the name: "Uncut Skill Gem (Level 20)".
   // Keep the suffix on `name` (bulk-exchange IDs are per-level, so we need the
@@ -461,15 +467,13 @@ export function parseItemText(rawText: string): PoeItem | null {
   const ward = extractNum(allLines, 'Runic Ward:') ?? extractNum(allLines, 'Ward:') ?? 0
   const block = extractNum(allLines, 'Chance to Block:') ?? 0
 
-  // Weapon damage. Strip thousands-separator commas first so big rolls like
-  // "425-1,148" aren't truncated at the comma. PoE writes ", " (with a space)
-  // when listing multiple ele ranges, so the global match below still splits
-  // them correctly after the commas are gone.
-  const physDamageLine = allLines.find((l) => l.startsWith('Physical Damage:'))?.replace(/,/g, '')
+  // Weapon damage. Ungroup first so big rolls like "425-1,148" or "677-1 016"
+  // aren't truncated at the separator.
+  const physDamageLine = allLines.find((l) => l.startsWith('Physical Damage:'))
   let physDamageMin: number | undefined
   let physDamageMax: number | undefined
   if (physDamageLine) {
-    const m = physDamageLine.match(/(\d+)-(\d+)/)
+    const m = ungroupNumbers(physDamageLine).match(/(\d+)-(\d+)/)
     if (m) {
       physDamageMin = parseInt(m[1], 10)
       physDamageMax = parseInt(m[2], 10)
@@ -489,15 +493,15 @@ export function parseItemText(rawText: string): PoeItem | null {
       l.startsWith('Lightning Damage:'),
   )
   for (const line of eleDamageLines) {
-    for (const m of line.replace(/,/g, '').matchAll(/(\d+)-(\d+)/g)) {
+    for (const m of ungroupNumbers(line).matchAll(/(\d+)-(\d+)/g)) {
       eleDamageAvg = (eleDamageAvg ?? 0) + (parseInt(m[1], 10) + parseInt(m[2], 10)) / 2
     }
   }
 
-  const chaosDamageLine = allLines.find((l) => l.startsWith('Chaos Damage:'))?.replace(/,/g, '')
+  const chaosDamageLine = allLines.find((l) => l.startsWith('Chaos Damage:'))
   let chaosDamageAvg: number | undefined
   if (chaosDamageLine) {
-    const m = chaosDamageLine.match(/(\d+)-(\d+)/)
+    const m = ungroupNumbers(chaosDamageLine).match(/(\d+)-(\d+)/)
     if (m) chaosDamageAvg = (parseInt(m[1], 10) + parseInt(m[2], 10)) / 2
   }
 
@@ -510,17 +514,15 @@ export function parseItemText(rawText: string): PoeItem | null {
   const reqDex = extractNum(allLines, 'Dex:') ?? 0
   const reqInt = extractNum(allLines, 'Int:') ?? 0
 
-  // "Requires Level" from the requirements section. Scoped to that section rather
-  // than read off allLines because gems print a `Level:` line in their property
-  // block *before* the requirements section -- an unscoped extractNum takes the
-  // first match and would return the gem level (parsed separately above).
+  // Scope PoE1's Level: to Requirements: so a gem's own level cannot win.
+  // PoE2 puts the level first on one line, e.g. "Requires: Level 24 (unmet), 20 Str".
   const reqSection = sections.find((s) => s.includes('Requirements:'))
   const requiredLevel = reqSection
     ? (extractNum(
         reqSection.split('\n').map((l) => l.trim()),
         'Level:',
       ) ?? undefined)
-    : undefined
+    : (extractNum(allLines, 'Requires: Level ') ?? undefined)
 
   // Sockets
   const socketLine = allLines.find((l) => l.startsWith('Sockets:'))
@@ -736,19 +738,24 @@ export function parseItemText(rawText: string): PoeItem | null {
       // by text length; dropFragmentDuplicates then discards every run that only
       // resolved through the loose substring fallbacks, so the extra candidates cannot
       // surface as duplicate rows.
-      const target = am.type === 'implicit' ? implicits : explicits
-      for (const line of stripped) target.push(line)
-      for (let start = 0; start < stripped.length; start++) {
-        for (let end = start + 2; end <= stripped.length; end++) {
-          target.push(stripped.slice(start, end).join('\n'))
-        }
-      }
+      pushLinesAndRuns(am.type === 'implicit' ? implicits : explicits, stripped)
     }
   }
 
   // A Viscera's roll is an implicit (trade indexes it on implicit.* ids), but a
-  // plain copy prints it bare, with no "(implicit)" suffix and no header, so the
-  // section scan above filed it as an explicit.
+  // plain copy prints it bare, with no "(implicit)" suffix and no header. The
+  // generic section scan only keeps lines shaped like "+N" / "N%", so it dropped
+  // value-less rolls ("Your Chaos Damage can Freeze") and bare-integer ones
+  // ("Reflects 467 Cold Damage to Melee Attackers") as flavour. The roll always
+  // sits in the section right after "Item Level:", so read it from there whole.
+  const visceraRoll = itemClass === 'Viscera' && advancedMods.length === 0 ? visceraRollLines(sections) : null
+  if (visceraRoll) {
+    explicits.length = 0
+    implicits.length = 0
+    pushLinesAndRuns(implicits, visceraRoll)
+  }
+  // Fallback when the item-level line isn't found (a non-English client): move
+  // whatever the section scan filed as explicits.
   if (itemClass === 'Viscera' && explicits.length > 0) {
     implicits.push(...explicits)
     explicits.length = 0
@@ -870,10 +877,18 @@ function parseGroupedInt(text: string): number {
   return parseInt(text.replace(/\D/g, ''), 10)
 }
 
+/** Drop thousands separators (comma, period, any space) from the whole numbers in a line
+ *  that holds more than one value, where `parseGroupedInt` would fuse them. Only a single
+ *  separator followed by exactly three digits counts, so the ", " between elemental ranges
+ *  survives. Not for decimal fields. */
+function ungroupNumbers(text: string): string {
+  return text.replace(/(?<=\d)[,.\s](?=\d{3}(?!\d))/g, '')
+}
+
 function extractNum(lines: string[], prefix: string): number | null {
   const line = lines.find((l) => l.startsWith(prefix))
   if (!line) return null
-  const match = line.replace(prefix, '').match(/\d+/)
+  const match = ungroupNumbers(line.replace(prefix, '')).match(/\d+/)
   return match ? parseInt(match[0], 10) : null
 }
 
@@ -989,9 +1004,6 @@ function parseModSections(sections: string[], explicits: string[], implicits: st
     'Reward:',
     'One Handed',
     'Two Handed',
-    'Bow',
-    'Staff',
-    'Wand',
     'Talisman Tier:',
     'Map Tier:',
     'Cost & Reservation',
@@ -1003,7 +1015,10 @@ function parseModSections(sections: string[], explicits: string[], implicits: st
   // picked as the explicit section.
   if (isCharm) skipPrefixes.push('Lasts ', 'Consumes ', 'Currently has ', 'Grants Immunity')
 
-  const skipSuffixes = ['--------']
+  // Whole-line skips. PoE1 prints a bare weapon-type line ("Bow", "Staff", "Wand")
+  // under the name; as prefixes these also ate real mods like "Bow Attacks fire 2
+  // additional Arrows", dropping them from the explicits (#697).
+  const skipSuffixes = ['--------', 'Bow', 'Staff', 'Wand']
 
   const isModLine = (line: string): boolean =>
     line.length > 0 &&
@@ -1100,6 +1115,37 @@ function parseModSections(sections: string[], explicits: string[], implicits: st
       break
     }
   }
+}
+
+/** Push each line, then every contiguous run of two or more lines joined by "\n".
+ *  The runs cover genuine multi-line stats and blocks that mix the two shapes
+ *  (#559); the matcher picks by text length and dropFragmentDuplicates discards
+ *  runs that only resolved through loose substring fallbacks. */
+function pushLinesAndRuns(target: string[], lines: string[]): void {
+  for (const line of lines) target.push(line)
+  for (let start = 0; start < lines.length; start++) {
+    for (let end = start + 2; end <= lines.length; end++) {
+      target.push(lines.slice(start, end).join('\n'))
+    }
+  }
+}
+
+const VISCERA_DESCRIPTION = /^Take this to the Wickerman\b/
+
+/** A plain-copy Viscera's roll lines: the section right after "Item Level:". The
+ *  layout is fixed (slot, optional requirements, item level, rolls, then a unique's
+ *  flavour text and the "Take this to the Wickerman" description), so the section
+ *  after the item level is the roll block whatever shape its lines have. Null when
+ *  that section is missing or is the description itself. */
+function visceraRollLines(sections: string[]): string[] | null {
+  const ilvlIdx = sections.findIndex((s) => s.split('\n').some((l) => l.trim().startsWith('Item Level:')))
+  if (ilvlIdx === -1 || ilvlIdx + 1 >= sections.length) return null
+  const lines = sections[ilvlIdx + 1]
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (lines.length === 0 || VISCERA_DESCRIPTION.test(lines[0])) return null
+  return lines.map((l) => l.replace(/(\d+(?:\.\d+)?)\(\d+(?:\.\d+)?-\d+(?:\.\d+)?\)/g, '$1'))
 }
 
 const VEILED_LINE = /^Veiled (Prefix|Suffix)$/

@@ -1,8 +1,10 @@
 import type { WebContents } from 'electron'
 import type Store from 'electron-store'
-import { getOverlayWindow, refreshOverlayGameTitles, setCloseOnClickOutside } from './overlay'
+import { getOverlayWindow, setCloseOnClickOutside } from './overlay'
 import { withPluginHotkeys } from './app-macros'
 import { getAppWindow } from './app-window'
+import { notifyRegexPresetsWritten } from './regex-remote'
+import { broadcastToWindows } from './window-broadcast'
 import { applyCheatSheetHotkeys, getCheatSheetsOverlay } from './cheat-sheets'
 import { reEvaluateLastItem, setOpenSide } from './evaluation'
 import { clearFilterState, loadFilter } from './filter-state'
@@ -13,6 +15,7 @@ import {
   setHotkey,
   setPriceCheckHotkey,
   refreshScopedHotkeys,
+  setOverlayZoomEnabled,
   setStashScrollEnabled,
   setStashScrollModifier,
   setWheelClickEnabled,
@@ -20,11 +23,12 @@ import {
 } from './hotkeys'
 import { applyPinnedZoneEnabled, getPinnedZoneOverlay } from './pinned-zone'
 import { getRadialMenuOverlay } from './radial-menu'
+import { dropLiveNotifyCards, getLiveNotifyOverlay, prepareLiveNotify } from './live-notify'
 import { updateOnlineSyncDir } from './online-sync'
 import { refreshPrices } from './trade/prices'
 import { setUpdateChannel } from './update/updater'
-import { applyPlatformPreference, setGameTitleOverrides } from '@scalpel/platform'
-import { platformSettingIdForKey } from './platform-settings'
+import { setTradeLinkEnabled, syncFirefoxOrigins } from './handlers/trade-link'
+import { clampLiveVolume } from '@shared/trade-link/live-volume'
 import type { AppSettings, CheatSheetsSettings, GameVariant, PoeProfile, RuntimeSettings } from '@shared/types'
 import {
   ACTIVE_PROFILE_ID_KEY,
@@ -48,7 +52,9 @@ export function broadcastSettingUpdate(sender: WebContents | null, key: SettingC
   // for the rest of the session. Null until the first open, which needs no
   // event: bootstrapTheme reads current settings when the window is created.
   const radialWin = getRadialMenuOverlay()?.getWindow() ?? null
-  for (const win of [getOverlayWindow(), getAppWindow(), csWin, pinnedWin, radialWin]) {
+  // Hides by opacity too, so it needs the updates for the same reason.
+  const liveWin = getLiveNotifyOverlay()?.getWindow() ?? null
+  for (const win of [getOverlayWindow(), getAppWindow(), csWin, pinnedWin, radialWin, liveWin]) {
     if (win && win.webContents !== sender) {
       win.webContents.send('setting-updated', key, value)
     }
@@ -101,6 +107,8 @@ function sideEffect(setting: ProfileChangedSetting, prevAppSettings?: AppSetting
     setAppMacros(withPluginHotkeys(value as AppSettings['appMacros']))
   } else if (key === 'stashScrollEnabled') {
     setStashScrollEnabled(value as boolean)
+  } else if (key === 'overlayResizable') {
+    setOverlayZoomEnabled(value as boolean)
   } else if (key === 'stashScrollModifier') {
     setStashScrollModifier(value as NonNullable<AppSettings['stashScrollModifier']>)
   } else if (key === 'wheelClickEnabled') {
@@ -109,6 +117,13 @@ function sideEffect(setting: ProfileChangedSetting, prevAppSettings?: AppSetting
     setWheelClickToggleKey(value)
   } else if (key === 'openSide') {
     setOpenSide(value as AppSettings['openSide'])
+  } else if (key === 'tradeLinkEnabled') {
+    setTradeLinkEnabled(value)
+  } else if (key === 'tradeLinkFirefoxOrigins') {
+    syncFirefoxOrigins(prevAppSettings?.tradeLinkFirefoxOrigins, value)
+  } else if (key === 'liveNotifyEnabled') {
+    if (value === false) dropLiveNotifyCards()
+    else prepareLiveNotify()
   } else if (key === 'updateChannel') {
     setUpdateChannel(value as string)
   } else if (key === 'useCurrentZoneAreaLevel') {
@@ -142,6 +157,10 @@ export function broadcastSettingUpdates(
       | undefined
     const currentLeague = current?.activeProfile?.league ?? changedProfile?.league ?? ''
     if (!previous || previousLeague !== currentLeague) broadcastLeagueUpdate(sender, currentLeague)
+    // The active profile owns the regex presets; pad renderers keep their chips
+    // across hide, so tell them (and the pad listener) the list changed.
+    broadcastToWindows('regex-presets-changed')
+    notifyRegexPresetsWritten()
   }
 }
 
@@ -181,16 +200,9 @@ export function applySetting<K extends keyof AppSettings>(
   } else if (key === PROFILE_VERSION_KEY) {
     changes = switchActiveProfileByGameVariant(store, value as GameVariant)
   } else {
-    store.set(key, value)
-    changes = [{ key, value } as ProfileChangedSetting]
-  }
-
-  const platformSettingId = platformSettingIdForKey(key)
-  if (platformSettingId) applyPlatformPreference(platformSettingId, value)
-
-  if (key === 'gameTitlePoe1' || key === 'gameTitlePoe2') {
-    setGameTitleOverrides({ poe1: store.get('gameTitlePoe1'), poe2: store.get('gameTitlePoe2') })
-    refreshOverlayGameTitles()
+    const stored = key === 'liveNotifyVolume' ? (clampLiveVolume(value) as AppSettings[K]) : value
+    store.set(key, stored)
+    changes = [{ key, value: stored } as ProfileChangedSetting]
   }
 
   if (key === ACTIVE_PROFILE_ID_KEY && changes.length === 0) {

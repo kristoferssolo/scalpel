@@ -3,9 +3,8 @@ import { release } from 'node:os'
 import { join } from 'node:path'
 import { app, type BrowserWindow, ipcMain, screen, shell } from 'electron'
 import type Store from 'electron-store'
-import { resolveLinuxEffectiveBackendsSnapshot } from '@scalpel/platform'
 import type { BugReportResult, RendererDiagnosticPayload, SerializedDiagnosticError } from '@shared/diagnostics'
-import { serializeDiagnosticError } from '@shared/diagnostics'
+import { isOverlaySource, serializeDiagnosticError } from '@shared/diagnostics'
 import { DISCORD_INVITE_URL, GITHUB_NEW_ISSUE_URL } from '@shared/endpoints'
 import type { AppSettings } from '@shared/types'
 import { getActiveProfile } from './profiles/profile-settings'
@@ -16,6 +15,9 @@ const MAX_LOG_BYTES = 256 * 1024
 // recent half so the file never grows without bound.
 const MAX_LOG_FILE_BYTES = 4 * 1024 * 1024
 const EARLY_LOGS: string[] = []
+// Crashpad files dumps in subfolders: reports/ on Windows, pending/ and completed/ elsewhere.
+const CRASH_DUMP_DIRS = ['reports', 'pending', 'completed']
+const GPU_INFO_TIMEOUT_MS = 3000
 
 // Provider-based diagnostics: each module registers a stateless getter.
 // runtimeDiagnosticsSummary() calls every provider and merges their output.
@@ -145,18 +147,13 @@ export function recordMainDiagnostic(kind: string, error: unknown): void {
   appendDiagnosticLine(`[${new Date().toISOString()}] [main:${kind}] ${formatError(serialized)}`)
 }
 
-function debugLoggingEnabled(): boolean {
-  return isDevRuntime() || process.env.SCALPEL_DEBUG_LOG === '1' || process.env.SCALPEL_DEBUG_LOG === 'true'
-}
-
-/** Synchronous one-line breadcrumb (no stack). Debug breadcrumbs are written in
- *  dev mode or when SCALPEL_DEBUG_LOG is enabled; info breadcrumbs always write.
- *  Pass a function on hot paths so the message is only built when written. */
-export function recordMainBreadcrumb(message: string | (() => string), level: 'info' | 'debug' = 'info'): void {
-  if (level === 'debug' && !debugLoggingEnabled()) return
-  const tag = level === 'debug' ? 'main:debug' : 'main:breadcrumb'
-  const text = typeof message === 'function' ? message() : message
-  appendDiagnosticLine(`[${new Date().toISOString()}] [${tag}] ${text}`)
+/** Synchronous one-line breadcrumb (no stack). Used to trace the shutdown
+ *  sequence: appendFileSync flushes before returning, so the last line written
+ *  survives even a native abort or a hang in the very next call. If the log ends
+ *  at "uIOhook.stop() calling" with no "returned", the uiohook worker-thread
+ *  join wedged; if it ends earlier, the crash beat the quit handlers. */
+export function recordMainBreadcrumb(message: string): void {
+  appendDiagnosticLine(`[${new Date().toISOString()}] [main:breadcrumb] ${message}`)
 }
 
 /** Wrap a native-event listener (uiohook-napi, electron-overlay-window) so a
@@ -185,7 +182,8 @@ function recordRendererDiagnostic(payload: RendererDiagnosticPayload): void {
       payload.error,
     )}`,
   )
-  if (isDevRuntime()) {
+  // Keep the log, but don't bring settings and DevTools in front of the game.
+  if (isDevRuntime() && !isOverlaySource(payload.source)) {
     const appWindow = getAppWindowRef?.()
     if (appWindow && !appWindow.isDestroyed()) {
       showAppWindowRef?.()
@@ -215,6 +213,8 @@ function settingsSummary(): Record<string, unknown> {
     filterDirConfigured: Boolean(profile?.filterDir),
     closeOnClickOutside: s.closeOnClickOutside,
     overlayScale: s.overlayScale,
+    overlayZoom: s.overlayZoom,
+    disableGpuRasterization: s.disableGpuRasterization,
     openSide: s.openSide,
     stashScrollEnabled: s.stashScrollEnabled,
     stashScrollModifier: s.stashScrollModifier,
@@ -232,20 +232,6 @@ function collectPlatformDiagnostics(): Record<string, unknown> {
     result.desktopSession = process.env.XDG_CURRENT_DESKTOP || process.env.DESKTOP_SESSION
     result.waylandDisplayPresent = Boolean(process.env.WAYLAND_DISPLAY)
     result.x11DisplayPresent = Boolean(process.env.DISPLAY)
-    try {
-      const s = (storeRef?.store ?? {}) as Record<string, unknown>
-      const effective = resolveLinuxEffectiveBackendsSnapshot({
-        displayMode: s.platformDisplayMode,
-        desktopEnvironment: s.platformDesktopEnvironment,
-        windowingMode: s.platformWindowingMode,
-        shortcutBackend: s.platformShortcutBackend,
-        clipboardBackend: s.platformClipboardBackend,
-        inputBackend: s.platformInputBackend,
-      })
-      if (effective) result.effectiveBackends = effective
-    } catch (err) {
-      result.effectiveBackendsError = String(err)
-    }
   }
 
   try {
@@ -302,14 +288,17 @@ function collectLogDiagnostics(): Record<string, unknown> {
   try {
     const crashDir = app.getPath('crashDumps')
     if (crashDir && existsSync(crashDir)) {
-      const dmpFiles = readdirSync(crashDir).filter((f) => f.endsWith('.dmp'))
+      const dmpFiles = CRASH_DUMP_DIRS.map((dir) => join(crashDir, dir))
+        .filter((dir) => existsSync(dir))
+        .flatMap((dir) => readdirSync(dir).map((f) => join(dir, f)))
+        .filter((f) => f.endsWith('.dmp'))
       result.recentCrashDumpCount = dmpFiles.length
       if (dmpFiles.length > 0) {
         const now = Date.now()
         let newest = 0
         for (const f of dmpFiles) {
           try {
-            const mtime = statSync(join(crashDir, f)).mtimeMs
+            const mtime = statSync(f).mtimeMs
             if (mtime > newest) newest = mtime
           } catch {
             /* individual file stat failure */
@@ -362,9 +351,46 @@ function githubIssueUrl(reportPath: string): string {
   return `${GITHUB_NEW_ISSUE_URL}?title=${title}&body=${encodeURIComponent(body)}`
 }
 
-function createBugReport(): BugReportResult {
+interface GpuInfo {
+  gpuDevice?: Array<{ active: boolean; vendorId: number; deviceId: number; driverVersion?: string }>
+  auxAttributes?: { glRenderer?: string }
+}
+
+async function gpuSummary(): Promise<unknown> {
+  // 'complete' names the model and the active GPU but waits on the GPU process,
+  // which may be the very thing that's broken. 'basic' still has ids and drivers.
+  for (const level of ['complete', 'basic'] as const) {
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const info = (await Promise.race([
+        app.getGPUInfo(level),
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('GPU info timed out')), GPU_INFO_TIMEOUT_MS)
+        }),
+      ])) as GpuInfo
+      const hex = (id: number): string => `0x${id.toString(16).padStart(4, '0')}`
+      return {
+        renderer: info.auxAttributes?.glRenderer,
+        devices: (info.gpuDevice ?? []).map((d) => ({
+          active: d.active,
+          vendorId: hex(d.vendorId),
+          deviceId: hex(d.deviceId),
+          driverVersion: d.driverVersion,
+        })),
+      }
+    } catch {
+      /* try the next level */
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return 'unavailable'
+}
+
+async function createBugReport(): Promise<BugReportResult> {
   const dir = diagnosticsDir()
   if (!dir) throw new Error('Diagnostics directory is not available yet')
+  const gpu = await gpuSummary()
   const createdAt = new Date().toISOString()
   const reportPath = join(dir, `scalpel-report-${createdAt.replace(/[:.]/g, '-')}.txt`)
   const content = redact(
@@ -374,6 +400,9 @@ function createBugReport(): BugReportResult {
       '',
       'Environment:',
       JSON.stringify(environmentSummary(), null, 2),
+      '',
+      'GPU:',
+      JSON.stringify(gpu, null, 2),
       '',
       'Settings summary:',
       JSON.stringify(settingsSummary(), null, 2),
@@ -393,7 +422,7 @@ function createBugReport(): BugReportResult {
 }
 
 export async function createAndOpenBugReport(): Promise<BugReportResult> {
-  const report = createBugReport()
+  const report = await createBugReport()
   await shell.openExternal(report.githubIssueUrl)
   shell.showItemInFolder(report.reportPath)
   return report
@@ -407,32 +436,6 @@ export function installEarlyDiagnostics(): void {
   process.on('unhandledRejection', (err) => {
     console.error('[UNHANDLED REJECTION]', err)
     recordMainDiagnostic('unhandledRejection', err)
-  })
-  // A JS exception is survivable; a native SIGSEGV is not. `exit` fires for a
-  // clean quit but NOT for a fatal signal, so its presence/absence in the log
-  // distinguishes a deliberate close from a crash in a native addon.
-  process.on('exit', (code) => {
-    recordMainBreadcrumb(`process-exit code=${code}`)
-  })
-
-  // Liveness trace: if the main event loop is blocked, the heartbeat stops; if
-  // the process dies from a native crash, it stops AND no `process-exit` line is
-  // written. Off by default because it fires every 5s and drowns real debug
-  // output; enable with SCALPEL_HEARTBEAT_LOG=1. `unref` keeps it from holding
-  // the app open.
-  if (debugLoggingEnabled() && process.env.SCALPEL_HEARTBEAT_LOG) {
-    const heartbeat = setInterval(() => recordMainBreadcrumb('main-heartbeat', 'debug'), 5000)
-    heartbeat.unref?.()
-  }
-
-  // Electron-side crashes are invisible to Node's uncaughtException handler.
-  app.on('render-process-gone', (_event, _webContents, details) => {
-    recordMainBreadcrumb(`render-process-gone reason=${details.reason} exitCode=${details.exitCode}`)
-  })
-  app.on('child-process-gone', (_event, details) => {
-    recordMainBreadcrumb(
-      `child-process-gone type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`,
-    )
   })
 }
 

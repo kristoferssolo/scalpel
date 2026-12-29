@@ -39,10 +39,12 @@ export const PSEUDO_CONTRIBUTIONS: Record<string, PseudoContribution[]> = {}
 export const PSEUDO_WEIGHT_GROUPS: Record<string, Array<{ id: string }>> = {}
 
 function buildPseudoMap(): void {
-  // Attribute -> resource conversions baked into PoE1: each Strength gives
-  // 0.5 Life, each Intelligence gives 0.5 Mana. Hybrid attribute mods (Str+Int,
+  // Attribute -> resource conversions: each Strength gives Life and each
+  // Intelligence gives Mana, 0.5 per point in PoE1 and 2 per point in PoE2 (trade2's
+  // own totals use 2, checked against live listings). Hybrid attribute mods (Str+Int,
   // all attributes) contribute via both halves. Anchored patterns so "+# to
   // Strength" doesn't also match "+# to Strength and Intelligence".
+  const perAttribute = getPoeVersion() === 2 ? 2 : 0.5
   type Mapping = [
     RegExp,
     string,
@@ -86,21 +88,39 @@ function buildPseudoMap(): void {
     [/to maximum life/i, 'pseudo.pseudo_total_life', 'Total Life'],
     [/to maximum mana/i, 'pseudo.pseudo_total_mana', 'Total Mana'],
     // Strength: +# Str alone, +# Str+Dex hybrid, +# Str+Int hybrid, +# all Attrs
-    [/^\+?# to Strength$/i, 'pseudo.pseudo_total_life', 'Total Life', 0.5, { attributeDerived: true }],
-    [/^\+?# to Strength and Dexterity$/i, 'pseudo.pseudo_total_life', 'Total Life', 0.5, { attributeDerived: true }],
-    [/^\+?# to Strength and Intelligence$/i, 'pseudo.pseudo_total_life', 'Total Life', 0.5, { attributeDerived: true }],
-    [/^\+?# to all Attributes$/i, 'pseudo.pseudo_total_life', 'Total Life', 0.5, { attributeDerived: true }],
+    [/^\+?# to Strength$/i, 'pseudo.pseudo_total_life', 'Total Life', perAttribute, { attributeDerived: true }],
+    [
+      /^\+?# to Strength and Dexterity$/i,
+      'pseudo.pseudo_total_life',
+      'Total Life',
+      perAttribute,
+      { attributeDerived: true },
+    ],
+    [
+      /^\+?# to Strength and Intelligence$/i,
+      'pseudo.pseudo_total_life',
+      'Total Life',
+      perAttribute,
+      { attributeDerived: true },
+    ],
+    [/^\+?# to all Attributes$/i, 'pseudo.pseudo_total_life', 'Total Life', perAttribute, { attributeDerived: true }],
     // Intelligence: +# Int alone, +# Dex+Int hybrid, +# Str+Int hybrid, +# all Attrs
-    [/^\+?# to Intelligence$/i, 'pseudo.pseudo_total_mana', 'Total Mana', 0.5, { attributeDerived: true }],
+    [/^\+?# to Intelligence$/i, 'pseudo.pseudo_total_mana', 'Total Mana', perAttribute, { attributeDerived: true }],
     [
       /^\+?# to Dexterity and Intelligence$/i,
       'pseudo.pseudo_total_mana',
       'Total Mana',
-      0.5,
+      perAttribute,
       { attributeDerived: true },
     ],
-    [/^\+?# to Strength and Intelligence$/i, 'pseudo.pseudo_total_mana', 'Total Mana', 0.5, { attributeDerived: true }],
-    [/^\+?# to all Attributes$/i, 'pseudo.pseudo_total_mana', 'Total Mana', 0.5, { attributeDerived: true }],
+    [
+      /^\+?# to Strength and Intelligence$/i,
+      'pseudo.pseudo_total_mana',
+      'Total Mana',
+      perAttribute,
+      { attributeDerived: true },
+    ],
+    [/^\+?# to all Attributes$/i, 'pseudo.pseudo_total_mana', 'Total Mana', perAttribute, { attributeDerived: true }],
   ]
 
   // Added elemental damage rolls -- consolidated into the trade pseudo when 2+
@@ -155,6 +175,41 @@ function buildPseudoMap(): void {
     for (const { color, pseudos } of extraColors) {
       const re = new RegExp(`^Gain #% of Damage as Extra ${color} Damage$`, 'i')
       for (const p of pseudos) pseudoMappings.push([re, p.id, p.label, 1, EXTRA_OPTS])
+    }
+
+    // PoE2-only: attribute totals, matching trade2's pseudo_total_<attribute> and
+    // pseudo_total_attributes. Checked against live listings: "+# to all Attributes"
+    // counts once toward each attribute and three times toward Total Attributes, and
+    // a hybrid counts toward both of its attributes.
+    //
+    // Handled like the resistance totals. Total Strength / Dexterity / Intelligence
+    // mirror Total Elemental / Total Chaos Resistance: on by default, and they replace
+    // the attribute rows that feed them, so "+# to all Attributes" becomes three
+    // per-attribute totals the same way all-res becomes Total Elemental. Total
+    // Attributes mirrors Total Resistance: an opt-in row on top, since Str vs Int
+    // matters for requirements and one summed number would lose that.
+    const ONE_ATTRIBUTE_OPTS = {}
+    const TOTAL_ATTRIBUTES_OPTS = { keepSourceRow: true, disabledByDefault: true }
+    const attributeSources: Array<[RegExp, string[]]> = [
+      [/^\+?# to Strength$/i, ['Strength']],
+      [/^\+?# to Dexterity$/i, ['Dexterity']],
+      [/^\+?# to Intelligence$/i, ['Intelligence']],
+      [/^\+?# to Strength and Dexterity$/i, ['Strength', 'Dexterity']],
+      [/^\+?# to Strength and Intelligence$/i, ['Strength', 'Intelligence']],
+      [/^\+?# to Dexterity and Intelligence$/i, ['Dexterity', 'Intelligence']],
+      [/^\+?# to all Attributes$/i, ['Strength', 'Dexterity', 'Intelligence']],
+    ]
+    for (const [re, attributes] of attributeSources) {
+      pseudoMappings.push([
+        re,
+        'pseudo.pseudo_total_attributes',
+        'Total Attributes',
+        attributes.length,
+        TOTAL_ATTRIBUTES_OPTS,
+      ])
+      for (const a of attributes) {
+        pseudoMappings.push([re, `pseudo.pseudo_total_${a.toLowerCase()}`, `Total ${a}`, 1, ONE_ATTRIBUTE_OPTS])
+      }
     }
   }
 
@@ -223,6 +278,15 @@ function buildPseudoMap(): void {
       }
     }
   }
+
+  // Combined totals are native searches too. Keep their contributor ids for
+  // listing comparisons, including hybrids that contribute to both parts.
+  if (getPoeVersion() === 2) {
+    for (const { pseudoId, parts } of POE2_COMBINED_PSEUDOS) {
+      const ids = new Set(parts.flatMap((part) => (PSEUDO_WEIGHT_GROUPS[part] ?? []).map((stat) => stat.id)))
+      PSEUDO_WEIGHT_GROUPS[pseudoId] = Array.from(ids, (id) => ({ id }))
+    }
+  }
 }
 
 export type PseudoAccumulatorEntry = {
@@ -262,6 +326,40 @@ export function accumulatePseudo(
     acc[c.pseudoId].total += value * c.multiplier
     acc[c.pseudoId].count += 1
   }
+}
+
+// PoE2 pseudos that are the sum of two totals the accumulator already holds.
+// trade2's pseudo_total_resistance is Total Elemental + Total Chaos Resistance
+// (checked against live listings), so it is offered, unchecked, only when the item
+// has both; with one of them it would just repeat that row.
+const POE2_COMBINED_PSEUDOS: Array<{ pseudoId: string; pseudoLabel: string; parts: string[] }> = [
+  {
+    pseudoId: 'pseudo.pseudo_total_resistance',
+    pseudoLabel: 'Total Resistance',
+    parts: ['pseudo.pseudo_total_elemental_resistance', 'pseudo.pseudo_total_chaos_resistance'],
+  },
+]
+
+/** The accumulator plus the PoE2 combined pseudos whose parts all reached their
+ *  quorum. Returns a new object; the input is left as it is. */
+export function withCombinedPseudos(
+  acc: Record<string, PseudoAccumulatorEntry>,
+): Record<string, PseudoAccumulatorEntry> {
+  if (getPoeVersion() !== 2) return acc
+  const out = { ...acc }
+  for (const c of POE2_COMBINED_PSEUDOS) {
+    const parts = c.parts.map((id) => acc[id])
+    if (parts.some((p) => !p || p.count < p.minCount)) continue
+    out[c.pseudoId] = {
+      pseudoId: c.pseudoId,
+      pseudoLabel: c.pseudoLabel,
+      total: parts.reduce((sum, p) => sum + (p?.total ?? 0), 0),
+      count: parts.reduce((sum, p) => sum + (p?.count ?? 0), 0),
+      minCount: 1,
+      disabledByDefault: true,
+    }
+  }
+  return out
 }
 
 /** Lazy-init the pseudo map if it hasn't been built yet and stat entries are

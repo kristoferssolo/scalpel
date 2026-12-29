@@ -3,14 +3,19 @@ import { SortFour } from '@icon-park/react'
 import { placeholderRangeMidpoint, scrubAccumulate } from './scrub-math'
 
 interface ScrubInputProps {
+  label?: string
   value: number | null
   onChange: (val: number | null) => void
   placeholder?: string
   min?: number
   max?: number
   step?: number
-  /** Value to prefill when clicking into an empty input */
+  /** Keep a literal zero for ranges where it differs from an empty field. */
+  allowZero?: boolean
+  /** Text to prefill when clicking into an empty input. Only kept on Enter or blur. */
   defaultValue?: number | null
+  /** Value an empty input starts from when scrubbed. Wins over the placeholder midpoint. */
+  scrubStart?: number | null
   /** Override text color (e.g. to tint when the value is invalid) */
   color?: string
   /** Decorative suffix shown next to the value in display mode (not during edit). */
@@ -22,13 +27,16 @@ interface ScrubInputProps {
 }
 
 export function ScrubInput({
+  label,
   value,
   onChange,
   placeholder = '0',
   min = 0,
   max = 99999,
   step,
+  allowZero = false,
   defaultValue,
+  scrubStart,
   color,
   suffix,
   decimals = 0,
@@ -45,6 +53,10 @@ export function ScrubInput({
   }
   const [editing, setEditing] = useState(false)
   const [editText, setEditText] = useState('')
+  const controlRef = useRef<HTMLDivElement>(null)
+  const restoreFocus = useRef(false)
+  // Closing the edit unmounts the focused input, and the blur from that must not commit.
+  const editClosed = useRef(false)
   const inputRef = useRef<HTMLInputElement>(null)
   const scrubRef = useRef<{ startX: number; startVal: number } | null>(null)
 
@@ -52,25 +64,44 @@ export function ScrubInput({
     if (editing && inputRef.current) {
       inputRef.current.focus()
       inputRef.current.select()
+    } else if (restoreFocus.current) {
+      restoreFocus.current = false
+      controlRef.current?.focus()
     }
   }, [editing])
 
-  const commitEdit = () => {
+  // Chromium steps a focused number input on wheel, but only when something listens
+  // non-passively. Otherwise the list under it scrolls. React's onWheel is passive.
+  useEffect(() => {
+    const input = inputRef.current
+    if (!editing || !input) return
+    const claimWheel = (): void => {}
+    input.addEventListener('wheel', claimWheel, { passive: false })
+    return () => input.removeEventListener('wheel', claimWheel)
+  }, [editing])
+
+  const closeEdit = () => {
+    editClosed.current = true
     setEditing(false)
+  }
+
+  const commitEdit = () => {
+    if (editClosed.current) return
+    closeEdit()
     const parsed = parseValue(editText)
-    if (Number.isNaN(parsed) || parsed === 0) onChange(null)
+    if (Number.isNaN(parsed) || (!allowZero && parsed === 0)) onChange(null)
     else onChange(snapToPrecision(Math.min(max, Math.max(min, parsed))))
   }
 
   const startScrub = (e: React.MouseEvent) => {
     if (editing) return
     e.preventDefault()
-    // Scrubbing an empty field starts at the midpoint of a "min-max" placeholder range
-    // (e.g. "20-40" -> 30) so it begins in a sensible middle rather than at 0. Falls
-    // back to 0 when the placeholder isn't a range. A populated field scrubs from its
-    // current value as before.
-    const rangeMid = value == null ? placeholderRangeMidpoint(placeholder) : null
-    const seed = value ?? (rangeMid != null ? snapToPrecision(Math.min(max, Math.max(min, rangeMid))) : 0)
+    // Scrubbing an empty field starts at `scrubStart`, else the midpoint of a "min-max"
+    // placeholder range (e.g. "20-40" -> 30) so it begins in a sensible middle rather
+    // than at 0. Falls back to 0 when there is neither. A populated field scrubs from
+    // its current value as before.
+    const emptyStart = scrubStart ?? placeholderRangeMidpoint(placeholder)
+    const seed = value ?? (emptyStart != null ? snapToPrecision(Math.min(max, Math.max(min, emptyStart))) : 0)
     scrubRef.current = { startX: e.clientX, startVal: seed }
     document.body.style.cursor = 'ew-resize'
     document.body.classList.add('scrubbing')
@@ -90,7 +121,7 @@ export function ScrubInput({
       accumulator = scrubAccumulate(accumulator, dx, effectiveStep)
       const clamped = Math.min(max, Math.max(min, accumulator))
       const snapped = snapToPrecision(Math.round(clamped / effectiveStep) * effectiveStep)
-      onChange(snapped !== 0 ? snapped : null)
+      onChange(allowZero || snapped !== 0 ? snapped : null)
     }
 
     const onUp = () => {
@@ -121,14 +152,11 @@ export function ScrubInput({
     window.addEventListener('mouseup', onUp)
   }
 
-  const handleClick = (_e: React.MouseEvent) => {
+  const handleClick = () => {
     if (!scrubRef.current) {
-      if (value == null && defaultValue != null) {
-        onChange(defaultValue)
-        setEditText(formatValue(defaultValue))
-      } else {
-        setEditText(value != null ? formatValue(value) : '')
-      }
+      const initial = value ?? defaultValue
+      setEditText(initial != null ? formatValue(initial) : '')
+      editClosed.current = false
       setEditing(true)
     }
   }
@@ -139,11 +167,20 @@ export function ScrubInput({
   const widthPx = max > 99999 ? Math.min(120, 20 + String(max).length * 9) : 70
   return (
     <div
+      ref={controlRef}
+      role={label && !editing ? 'button' : undefined}
+      tabIndex={label && !editing ? 0 : undefined}
+      aria-label={label && !editing ? `${label} ${value ?? placeholder}${suffix ?? ''}` : undefined}
+      onKeyDown={(event) => {
+        if (!label || editing || (event.key !== 'Enter' && event.key !== ' ')) return
+        event.preventDefault()
+        handleClick()
+      }}
       onMouseDown={editing ? undefined : startScrub}
       onClick={editing ? undefined : handleClick}
-      className="h-7 flex items-center justify-between px-2 rounded-[3px] text-[13px] select-none"
+      className="min-h-7 flex items-center justify-between px-2 rounded-[3px] text-[13px] tabular-nums select-none"
       style={{
-        width: widthPx,
+        width: `max(${widthPx}px, calc(5ch + 30px))`,
         background: 'rgba(0,0,0,0.3)',
         cursor: editing ? 'text' : 'ew-resize',
         color: color ?? (value != null ? 'var(--text)' : 'var(--text-dim)'),
@@ -153,13 +190,18 @@ export function ScrubInput({
       {editing ? (
         <input
           ref={inputRef}
+          aria-label={label}
           type="number"
           value={editText}
           onChange={(e) => setEditText(e.target.value)}
           onBlur={commitEdit}
           onKeyDown={(e) => {
+            if (e.key !== 'Enter' && e.key !== 'Escape') return
+            e.preventDefault()
+            e.stopPropagation()
+            restoreFocus.current = Boolean(label)
             if (e.key === 'Enter') commitEdit()
-            if (e.key === 'Escape') setEditing(false)
+            else closeEdit()
           }}
           className="w-full bg-transparent border-none outline-none text-[13px] text-inherit"
           style={{ padding: 0 }}
@@ -167,7 +209,7 @@ export function ScrubInput({
           max={max}
         />
       ) : (
-        <span style={value == null ? { opacity: 0.4 } : undefined}>
+        <span>
           {value != null ? formatValue(value) : placeholder}
           {suffix}
         </span>

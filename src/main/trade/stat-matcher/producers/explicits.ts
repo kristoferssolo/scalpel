@@ -1,12 +1,13 @@
 import { getPoeVersion } from '@main/game-state'
+import { isBossInvitation } from './maps'
 import { isPremiumMod } from './premium'
 import { attachTierLadder } from './tier-attach'
-import { BENEFICIAL_NEGATIVE_KEYWORDS } from '@shared/data/trade/beneficial-negatives'
+import { isBeneficialNegativeMod } from '@shared/data/trade/beneficial-negatives'
 import { isClusterJewel } from '@shared/poe-item'
 import type { ModTier } from '@shared/data/tiers/types'
 import { modSourceForAffix } from '@shared/data/tiers/mod-sources'
 import type { StatFilter } from '../../trade'
-import { resolveStaffBlockAttackStatId } from '../../stat-exceptions'
+import { resolvePoe2ClassTwinStatId, resolveStaffBlockAttackStatId } from '../../stat-exceptions'
 import { findAdvMod } from '../adv-mods'
 import { computeValueBounds } from '../bounds'
 import { isDefenseMod, isLocalMod, isLowPriority } from '../classification'
@@ -326,6 +327,9 @@ export function processExplicits(ctx: MatchContext): StatFilter[] {
       // forced onto the staves id (and unique staves still get the Staves twin).
       matched.statId = resolveStaffBlockAttackStatId(matched.statId, itemInfo?.itemClass)
 
+      // PoE2 publishes several stats under identical text with one id per item class.
+      if (isPoe2) matched.statId = resolvePoe2ClassTwinStatId(matched.statId, itemInfo, isWeapon)
+
       // Determine if this value is fixed or rolled, and capture tier/range for display
       // Fixed values (min === max in tier range, or no range) use exact match
       // Rolled values use percentage-based min
@@ -410,7 +414,7 @@ export function processExplicits(ctx: MatchContext): StatFilter[] {
       // while truly negative mods (e.g. "-50% to Lightning Resistance") use max. Some keywords mark
       // the negative as beneficial (more negative = better, use max). Shared with buildTabletFilters.
       const isNegative = matched.value != null && matched.value < 0
-      const isBeneficialNegative = isNegative && BENEFICIAL_NEGATIVE_KEYWORDS.some((p) => p.test(mod))
+      const isBeneficialNegative = isNegative && isBeneficialNegativeMod(mod)
       const bounds = computeValueBounds({ value: matched.value, pct, isBeneficialNegative, isFixedValue })
       let minValue = bounds.min
       // For uniques, don't default below the mod's minimum possible roll unless the item's actual
@@ -519,7 +523,10 @@ export function processExplicits(ctx: MatchContext): StatFilter[] {
         // drivers -- default them off like PoE1 maps. The yield chips (tier, pack size,
         // rarity, magic/rare monsters) come from buildMapFilters (type 'map'), so they
         // are unaffected and keep their own enabled-by-default state.
-        itemInfo?.itemClass === 'Waystones'
+        itemInfo?.itemClass === 'Waystones' ||
+        // Boss invitations roll the same monster-difficulty mods as a map; what they
+        // sell on is the Atlas Drops / Rarity block, which buildMapFilters supplies.
+        isBossInvitation(itemInfo?.itemClass)
       const forcedOn = isFractured || isFoulborn
       // A detrimental negative roll (value < 0 and not a beneficial negative like
       // "reduced mana cost") is a downside, not a reason to buy. Default it off,

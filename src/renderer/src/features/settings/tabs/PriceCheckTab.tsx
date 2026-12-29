@@ -2,18 +2,21 @@ import type { AppSettings, ProfileSettingValue, RuntimeSettings } from '@shared/
 import { PoeLoginButton } from './PoeLoginButton'
 import { HotkeyField } from '@renderer/components/primitives/HotkeyField'
 import {
-  ADAPTIVE_MODE_OPTIONS,
-  AFFIXES_PRECHECKED_OPTIONS,
-  LISTED_TIME_OPTIONS,
+  getAdaptiveModeOptions,
+  getAffixesPrecheckedOptions,
+  getListedTimeOptions,
+  getModHighlightOptions,
   getPriceOptions,
   normalizePriceOption,
-  RESULTS_VIEW_OPTIONS,
-  STATUS_OPTIONS,
-  TIMELESS_SEARCH_OPTIONS,
+  getResultsViewOptions,
+  getStatusOptions,
+  getTimelessSearchOptions,
 } from '@renderer/shared/trade-settings'
+import { RemoveButton } from '@renderer/components/RemoveButton'
 import { SettingSelectBox } from '@renderer/components/primitives/SettingSelectBox'
 import { SettingToggleBox } from '@renderer/components/primitives/SettingToggleBox'
 import { m } from '@shared/paraglide/messages.js'
+import { clampLiveVolume } from '@shared/trade-link/live-volume'
 
 interface Props {
   settings: RuntimeSettings
@@ -23,6 +26,12 @@ interface Props {
 }
 
 export function PriceCheckTab({ settings, update, updateProfile, tryHotkey }: Props): JSX.Element {
+  // Each of these only does something while the ones before it are on.
+  const linkOn = settings.tradeLinkEnabled ?? true
+  const firefoxOrigins = settings.tradeLinkFirefoxOrigins ?? []
+  const notifyOn = linkOn && (settings.liveNotifyEnabled ?? true)
+  const soundOn = notifyOn && (settings.liveNotifySound ?? true)
+  const volume = clampLiveVolume(settings.liveNotifyVolume)
   return (
     <>
       <div className="settings-section-title mt-3">{m.settings_pc_trade_settings()}</div>
@@ -55,7 +64,7 @@ export function PriceCheckTab({ settings, update, updateProfile, tryHotkey }: Pr
         <SettingSelectBox
           label={m.settings_pc_trade_listings()}
           value={settings.tradeStatus ?? 'securable'}
-          options={STATUS_OPTIONS}
+          options={getStatusOptions()}
           onChange={(v) => update('tradeStatus', v)}
         />
         <SettingSelectBox
@@ -67,13 +76,13 @@ export function PriceCheckTab({ settings, update, updateProfile, tryHotkey }: Pr
         <SettingSelectBox
           label={m.settings_pc_listing_time()}
           value={settings.tradeDefaultListedTime ?? ''}
-          options={LISTED_TIME_OPTIONS}
+          options={getListedTimeOptions()}
           onChange={(v) => update('tradeDefaultListedTime', v)}
         />
         <SettingSelectBox
           label={m.settings_pc_results_view()}
           value={settings.tradeResultsView ?? 'default'}
-          options={RESULTS_VIEW_OPTIONS}
+          options={getResultsViewOptions()}
           onChange={(v) => update('tradeResultsView', v)}
         />
         <SettingToggleBox
@@ -101,31 +110,41 @@ export function PriceCheckTab({ settings, update, updateProfile, tryHotkey }: Pr
         <SettingSelectBox
           label={m.settings_pc_adaptive_defaults()}
           value={settings.adaptiveDefaultsMode ?? 'eager'}
-          options={ADAPTIVE_MODE_OPTIONS}
+          options={getAdaptiveModeOptions()}
           onChange={(v) => update('adaptiveDefaultsMode', v)}
         />
         <SettingSelectBox
           label={m.settings_pc_affixes_prechecked()}
           value={settings.tradeAffixesPrechecked ?? 'default'}
-          options={AFFIXES_PRECHECKED_OPTIONS}
+          options={getAffixesPrecheckedOptions()}
           onChange={(v) => update('tradeAffixesPrechecked', v)}
-        />
-        <SettingSelectBox
-          label={m.settings_pc_timeless_search()}
-          value={settings.tradeTimelessSearch ?? 'seed'}
-          options={TIMELESS_SEARCH_OPTIONS}
-          onChange={(v) => update('tradeTimelessSearch', v)}
         />
       </div>
 
-      <div className="settings-section-title mt-3">{m.settings_pc_additional()}</div>
+      <div className="settings-section-title mt-3">{m.settings_pc_search_behavior()}</div>
 
-      {/* Tighten the toggle group; outer fragment gap is for top-level sections, too sparse for stacked rows. */}
-      <div className="flex flex-col gap-[10px]">
+      {/* Most useful first. items-end keeps the boxes in a row aligned when one label wraps. */}
+      <div className="grid grid-cols-2 items-end gap-x-2 gap-y-[10px]">
         <SettingToggleBox
-          label={m.settings_pc_crafting_ready()}
-          checked={settings.tradePoe2CraftingReadyDefault ?? true}
-          onChange={(val) => update('tradePoe2CraftingReadyDefault', val)}
+          label={m.settings_pc_never_autosearch()}
+          checked={settings.tradeNeverAutoSearch ?? false}
+          onChange={(val) => update('tradeNeverAutoSearch', val)}
+        />
+        <SettingToggleBox
+          label={m.settings_pc_search_on_hover()}
+          checked={settings.tradeSearchOnHover ?? true}
+          onChange={(val) => update('tradeSearchOnHover', val)}
+        />
+        <SettingSelectBox
+          label={m.settings_pc_mods_highlighted()}
+          value={settings.tradeModHighlight ?? 'none'}
+          options={getModHighlightOptions()}
+          onChange={(v) => update('tradeModHighlight', v)}
+        />
+        <SettingToggleBox
+          label={m.settings_pc_show_nudger()}
+          checked={settings.tradeShowNudger ?? false}
+          onChange={(val) => update('tradeShowNudger', val)}
         />
         <SettingToggleBox
           label={m.settings_pc_keep_unchecked()}
@@ -133,15 +152,101 @@ export function PriceCheckTab({ settings, update, updateProfile, tryHotkey }: Pr
           onChange={(val) => update('tradeKeepUncheckedVisible', val)}
         />
         <SettingToggleBox
+          label={m.settings_pc_show_search_labels()}
+          checked={settings.tradeShowSearchLabels ?? true}
+          onChange={(val) => update('tradeShowSearchLabels', val)}
+        />
+        <SettingToggleBox
           label={m.settings_pc_no_fade_unchecked()}
           checked={settings.tradeNoFadeUnchecked ?? false}
           onChange={(val) => update('tradeNoFadeUnchecked', val)}
         />
+      </div>
+
+      <div className="settings-section-title mt-3">{m.settings_pc_game_specific()}</div>
+
+      <div className="grid grid-cols-2 items-end gap-x-2 gap-y-[10px]">
         <SettingToggleBox
-          label={m.settings_pc_never_autosearch()}
-          checked={settings.tradeNeverAutoSearch ?? false}
-          onChange={(val) => update('tradeNeverAutoSearch', val)}
+          label={m.settings_pc_crafting_ready()}
+          checked={settings.tradePoe2CraftingReadyDefault ?? true}
+          onChange={(val) => update('tradePoe2CraftingReadyDefault', val)}
         />
+        <SettingToggleBox
+          label={m.settings_pc_show_bonded_mods()}
+          checked={settings.tradeShowBondedMods ?? false}
+          onChange={(val) => update('tradeShowBondedMods', val)}
+        />
+        <SettingSelectBox
+          label={m.settings_pc_timeless_search()}
+          value={settings.tradeTimelessSearch ?? 'seed'}
+          options={getTimelessSearchOptions()}
+          onChange={(v) => update('tradeTimelessSearch', v)}
+        />
+      </div>
+
+      <div className="settings-section-title mt-3">{m.settings_pc_trade_link_heading()}</div>
+
+      <div className="grid grid-cols-2 items-end gap-x-2 gap-y-[10px]">
+        <SettingToggleBox
+          label={m.settings_pc_trade_link()}
+          checked={linkOn}
+          onChange={(val) => update('tradeLinkEnabled', val)}
+        />
+        <SettingToggleBox
+          label={m.settings_pc_live_notify()}
+          checked={settings.liveNotifyEnabled ?? true}
+          disabled={!linkOn}
+          onChange={(val) => update('liveNotifyEnabled', val)}
+        />
+        <SettingToggleBox
+          label={m.settings_pc_live_sound()}
+          checked={settings.liveNotifySound ?? true}
+          disabled={!notifyOn}
+          onChange={(val) => update('liveNotifySound', val)}
+        />
+        <section>
+          <label htmlFor="live-notify-volume">{m.settings_pc_live_volume()}</label>
+          <div className="setting-box mt-[2px] min-h-[40px] flex items-center gap-[10px]">
+            <input
+              id="live-notify-volume"
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={volume}
+              disabled={!soundOn}
+              onChange={(e) => update('liveNotifyVolume', parseInt(e.target.value, 10))}
+              className="flex-1 disabled:opacity-30 disabled:cursor-default"
+            />
+            <span
+              className={`text-[13px] font-semibold min-w-[36px] text-right ${soundOn ? 'text-text' : 'text-text-dim'}`}
+            >
+              {volume}%
+            </span>
+          </div>
+        </section>
+        {firefoxOrigins.length > 0 && (
+          <ul className="col-span-2 flex flex-col gap-[4px] list-none m-0 p-0">
+            {firefoxOrigins.map((origin) => {
+              // Firefox's own random id for the install. The start is enough to tell two apart.
+              const id = origin.replace('moz-extension://', '').slice(0, 8)
+              return (
+                <li key={origin} className="setting-box !cursor-default">
+                  {m.settings_pc_trade_link_firefox({ id })}
+                  <RemoveButton
+                    label={m.settings_pc_trade_link_disconnect({ id })}
+                    onClick={() =>
+                      update(
+                        'tradeLinkFirefoxOrigins',
+                        firefoxOrigins.filter((o) => o !== origin),
+                      )
+                    }
+                  />
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </div>
     </>
   )

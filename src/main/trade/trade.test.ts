@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // electron's `net` at module scope, so the mock has to be installed before `./trade`
 // is loaded. Tests that don't care about captured requests (e.g. buildGemTypeField)
 // still work -- they just never call into a path that invokes net.request.
-const capturedRequests: Array<{ url: string; method: string; body?: string }> = []
+const capturedRequests: Array<{ url: string; method: string; body?: string; headers?: Record<string, string> }> = []
 
 // Per-test override for the body the mocked net returns on a `/fetch/` request.
 // Default (null) keeps the empty-result body so request-asserting tests are
@@ -13,6 +13,9 @@ let mockFetchBody: string | null = null
 
 // Same, for `/search/` requests -- error-body tests set this to a GGG rejection.
 let mockSearchBody: string | null = null
+
+// Bodies the mocked net returns on `/whisper` posts, in order; empty = `{"success":true}`.
+let mockWhisperBodies: string[] = []
 
 interface CapturedTradeFilterGroup {
   filters: Record<string, { min?: number; option?: string }>
@@ -65,6 +68,7 @@ vi.mock('electron', () => ({
         url: string
         method: string
         body?: string
+        headers?: Record<string, string>
       }
       capturedRequests.push(entry)
       let responseCb: ((resp: unknown) => void) | null = null
@@ -72,7 +76,9 @@ vi.mock('electron', () => ({
         on: (event: string, cb: unknown) => {
           if (event === 'response') responseCb = cb as typeof responseCb
         },
-        setHeader: vi.fn(),
+        setHeader: vi.fn((name: string, value: string) => {
+          entry.headers = { ...entry.headers, [name]: value }
+        }),
         write: vi.fn((body: string) => {
           entry.body = body
         }),
@@ -89,8 +95,9 @@ vi.mock('electron', () => ({
                 if (event === 'end') endCb = cb as typeof endCb
               },
             })
-            const body =
-              mockSearchBody != null && entry.url.includes('/search/')
+            const body = entry.url.endsWith('/whisper')
+              ? (mockWhisperBodies.shift() ?? '{"success":true}')
+              : mockSearchBody != null && entry.url.includes('/search/')
                 ? mockSearchBody
                 : mockFetchBody != null && entry.url.includes('/fetch/')
                   ? mockFetchBody
@@ -115,6 +122,7 @@ import {
   buildGemTypeField,
   buildRegexStatGroups,
   fetchMoreListings,
+  hasTradeLogin,
   getBulkExchangeId,
   isBulkExchangeItem,
   modEntryText,
@@ -126,6 +134,10 @@ import {
   searchNeedsLogin,
   stripTradeTokens,
   _resetRateLimitsForTests,
+  _resetListingActionsForTests,
+  sendListingAction,
+  setOnTradeLoginChange,
+  setTradeAuthCookie,
   type FetchEntry,
   type StatFilter,
 } from './trade'
@@ -134,6 +146,7 @@ import { TRANSFIGURED_GEM_DISC } from '@shared/data/trade/transfigured-gems'
 import { setPoeVersion } from '../game-state'
 import { getUniquesByBase, _setUniquesByBaseForTests } from './prices'
 import { matchItemMods, _setStatEntriesForTests } from './stat-matcher'
+import { _setIndexedEndgameKeysForTests } from './endgame-filter-support'
 
 // Shared rare-body-armour fixture for the searchTrade describes below. The
 // evasion/energyShield feed the defence-filter tests and are harmless to the
@@ -297,6 +310,23 @@ describe('parseFetchedListings', () => {
     ])
     expect(listing.itemData?.gemLevel).toBe(20)
   })
+
+  it.each([
+    ['PoE1', [{ name: 'Level', values: [['65', 0]] }], 65],
+    ['PoE2 tagged', [{ name: '[Level]', values: [['65', 0]] }], 65],
+    ['attribute-only', [{ name: '[Dexterity|Dex]', values: [['163', 1]] }], undefined],
+    ['missing', undefined, undefined],
+  ])('reads the level requirement from %s requirements', (_label, requirements, expected) => {
+    const [listing] = parseFetchedListings([
+      {
+        id: 'req',
+        listing: { account: { name: 'seller' } },
+        item: { baseType: 'Steelmail Gauntlets', ilvl: 82, requirements },
+      } as FetchEntry,
+    ])
+    expect(listing.itemData?.requiredLevel).toBe(expected)
+  })
+
   const baseListing: FetchEntry['listing'] = {
     price: { amount: 5, currency: 'exalted' },
     account: { name: 'Tester', lastCharacterName: 'Hero', online: { status: 'online' } },
@@ -330,6 +360,49 @@ describe('parseFetchedListings', () => {
     ])
     expect(listing.itemData?.veiledSlots).toEqual(['prefix', 'suffix'])
     expect(listing.itemData?.explicitMods).toEqual(['Attacks with this Weapon deal Double Damage'])
+  })
+
+  it('attaches each PoE2 rune to the socket it sits in', () => {
+    const rune = {
+      typeLine: 'Perfect Iron Rune',
+      icon: 'icon.png',
+      socketedIcon: 'socketed.png',
+      socket: 1,
+      explicitMods: [{ description: 'Armour: 20% increased [Armour|Armour]' }],
+      bondedMods: ['[ShamanOnlyMods|Bonded]:', '+20 to maximum Life'],
+    }
+    const entry = {
+      id: 'r1',
+      listing: baseListing,
+      item: {
+        sockets: [
+          { group: 0, type: 'rune' },
+          { group: 1, type: 'rune' },
+          { group: 2, type: 'gem' },
+        ],
+        socketedItems: [rune, { typeLine: 'Spear Throw' }, { typeLine: 'Some Gem', socket: 2 }],
+      },
+    } as unknown as FetchEntry
+    const before = structuredClone(entry)
+
+    const [listing] = parseFetchedListings([entry])
+
+    expect(listing.itemData?.sockets).toEqual([
+      { group: 0, type: 'rune' },
+      {
+        group: 1,
+        type: 'rune',
+        rune: {
+          name: 'Perfect Iron Rune',
+          icon: 'icon.png',
+          socketedIcon: 'socketed.png',
+          mods: ['Armour: 20% increased Armour'],
+          bondedMods: ['Bonded:', '+20 to maximum Life'],
+        },
+      },
+      { group: 2, type: 'gem' },
+    ])
+    expect(entry).toEqual(before)
   })
 
   it('parses PoE2 object-shaped explicit mods without throwing, extracting text + inline tiers', () => {
@@ -368,6 +441,7 @@ describe('parseFetchedListings', () => {
     expect(data.explicitMods).toContain('+34 to maximum Life')
     expect(data.explicitMods).toContain('10% increased Armour')
     expect(data.implicitMods).toEqual(['Has 1 Charm Slot'])
+    expect(data.modStatIds?.explicit['10% increased Armour']).toBe('explicit.stat_1062208444')
     // Tier/range data is read from the inline `mods` array, keyed by stripped text.
     expect(data.modTiers?.['+34 to maximum Life']).toEqual({ tier: 'P8', name: 'Sanguine', ranges: '30-39' })
     expect(data.modTiers?.['10% increased Armour']).toEqual({ tier: 'P6', name: "Oyster's", ranges: '8-12' })
@@ -411,6 +485,7 @@ describe('parseFetchedListings', () => {
     const [listing] = parseFetchedListings([entry])
     const data = listing.itemData!
     expect(data.explicitMods).toEqual(['+76 to maximum Life'])
+    expect(data.modStatIds?.explicit['+76 to maximum Life']).toBe('explicit.stat_3299347043')
     expect(data.modTiers?.['+76 to maximum Life']).toEqual({ tier: 'P2', name: 'Hale', ranges: '70-79' })
   })
 
@@ -696,9 +771,18 @@ describe('fetchMoreListings (pagination mapper)', () => {
             typeLine: 'Glaciated Wide Belt',
             baseType: 'Wide Belt',
             frameType: 1,
+            properties: [{ name: '[Quality]', values: [['+20%', 1]] }],
+            runeMods: [
+              { description: '+18% to [Fire] Resistance', domain: 'rune' },
+              { description: '[ShamanOnlyMods|Bonded]: +20 to maximum [Life]', domain: 'rune' },
+            ],
             implicitMods: ['Has 1 [Charm] Slot'],
             explicitMods: [
-              { description: '+34 to maximum [Life|Life]', hash: 'h', mods: [{ name: 'Sanguine', tier: 'P8' }] },
+              {
+                description: '+34 to maximum [Life|Life]',
+                hash: 'stat.explicit.stat_3299347043',
+                mods: [{ name: 'Sanguine', tier: 'P8' }],
+              },
             ],
           },
         },
@@ -708,6 +792,9 @@ describe('fetchMoreListings (pagination mapper)', () => {
     const { listings } = await fetchMoreListings('query-id', ['p1'])
     expect(listings).toHaveLength(1)
     expect(listings[0].itemData?.explicitMods).toEqual(['+34 to maximum Life'])
+    expect(listings[0].itemData?.modStatIds?.explicit['+34 to maximum Life']).toBe('explicit.stat_3299347043')
+    expect(listings[0].itemData?.mapProperties).toEqual([{ name: 'Quality', value: '+20%' }])
+    expect(listings[0].itemData?.runeMods).toEqual(['+18% to Fire Resistance', 'Bonded: +20 to maximum Life'])
     expect(listings[0].itemData?.implicitMods).toEqual(['Has 1 Charm Slot'])
   })
 
@@ -724,7 +811,12 @@ describe('fetchMoreListings (pagination mapper)', () => {
             frameType: 1,
             explicitMods: [
               { description: '+34 to maximum Life', domain: 'explicit' },
-              { description: '+26% to Chaos Resistance', domain: 'fractured', flags: { fractured: true } },
+              {
+                description: '+26% to Chaos Resistance',
+                hash: 'stat.explicit.stat_chaos',
+                domain: 'fractured',
+                flags: { fractured: true },
+              },
             ],
           },
         },
@@ -734,7 +826,32 @@ describe('fetchMoreListings (pagination mapper)', () => {
     const { listings } = await fetchMoreListings('query-id', ['p2'])
     expect(listings).toHaveLength(1)
     expect(listings[0].itemData?.fracturedMods).toEqual(['+26% to Chaos Resistance'])
+    expect(listings[0].itemData?.modStatIds?.fractured['+26% to Chaos Resistance']).toBe('explicit.stat_chaos')
     expect(listings[0].itemData?.explicitMods).toEqual(['+34 to maximum Life', '+26% to Chaos Resistance'])
+  })
+
+  it('keeps sockets and their runes past the first page (#725)', async () => {
+    mockFetchBody = JSON.stringify({
+      result: [
+        {
+          id: 'p3',
+          listing: { account: { name: 'A' }, price: { amount: 1, currency: 'exalted' } },
+          item: {
+            typeLine: 'Vile Robe',
+            baseType: 'Vile Robe',
+            frameType: 2,
+            sockets: [
+              { group: 0, type: 'rune' },
+              { group: 1, type: 'rune' },
+            ],
+            socketedItems: [{ typeLine: 'Perfect Iron Rune', socket: 1 }],
+          },
+        },
+      ],
+    })
+
+    const { listings } = await fetchMoreListings('query-id', ['p3'])
+    expect(listings[0].itemData?.sockets?.map((s) => s.rune?.name)).toEqual([undefined, 'Perfect Iron Rune'])
   })
 })
 
@@ -2548,6 +2665,31 @@ describe('searchTrade pseudo emission', () => {
     expect(result.loginRequiredPseudoIds).toBeUndefined()
   })
 
+  it('reports the rows it sent on the no-results path', async () => {
+    setPoeVersion(2)
+    const result = await searchTrade('Fate of the Vaal', bodyArmourItem, [lifePseudo, addsElePseudo], {
+      tradeStatus: 'any',
+      loggedIn: false,
+    })
+    expect(result.listings).toEqual([])
+    expect(result.sentFilterIndexes).toEqual([0])
+  })
+
+  it('reports the rows it sent on the results path', async () => {
+    setPoeVersion(2)
+    mockSearchBody = JSON.stringify({ id: 'q1', total: 1, result: ['listing-a'] })
+    try {
+      const result = await searchTrade('Fate of the Vaal', bodyArmourItem, [lifePseudo, addsElePseudo], {
+        tradeStatus: 'any',
+        loggedIn: true,
+      })
+      expect(result.queryId).toBe('q1')
+      expect(result.sentFilterIndexes).toEqual([0, 1])
+    } finally {
+      mockSearchBody = null
+    }
+  })
+
   it('searchNeedsLogin: true only for an enabled weighted pseudo on PoE2', () => {
     setPoeVersion(2)
     expect(searchNeedsLogin([addsElePseudo])).toBe(true)
@@ -2880,8 +3022,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       [],
       'any',
-      {},
-      {},
       {
         corrupted: true,
         uncorrupted: false,
@@ -2910,8 +3050,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       [],
       'any',
-      {},
-      {},
       { corrupted: false, uncorrupted: false, delirious: false, anyPack: false },
       { packSize: null, monsterEffectiveness: null, monsterRarity: null, itemRarity: null, dropChance: null },
       'any',
@@ -2929,8 +3067,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       [],
       'any',
-      {},
-      {},
       { corrupted: false, uncorrupted: false, delirious: false, anyPack: false },
       { packSize: null, monsterEffectiveness: null, monsterRarity: null, itemRarity: null, dropChance: null },
       'any',
@@ -2956,8 +3092,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       ['#% increased Magic Monsters|Area has patches of Ignited Ground'],
       'any',
-      {},
-      {},
       {
         corrupted: false,
         uncorrupted: false,
@@ -2982,8 +3116,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       [],
       'any',
-      {},
-      {},
       {
         corrupted: false,
         uncorrupted: false,
@@ -3008,8 +3140,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       [],
       'any',
-      {},
-      {},
       {
         corrupted: false,
         uncorrupted: true,
@@ -3027,25 +3157,85 @@ describe('searchWaystonesByRegex', () => {
     expect(body.query.filters.misc_filters?.filters.corrupted).toEqual({ option: 'false' })
   })
 
-  it('does NOT send Quantity & yield thresholds to trade (disabled for now)', async () => {
-    await searchWaystonesByRegex(
-      'Standard',
-      14,
-      [],
-      [],
-      'any',
-      {},
-      {},
-      { corrupted: false, uncorrupted: false, delirious: false, anyPack: false },
-      { packSize: 50, monsterEffectiveness: 30, monsterRarity: 25, itemRarity: 40, dropChance: 200 },
-      'any',
-      'exalted_divine',
-      true,
-    )
-    const req = capturedRequests.find((r) => r.url.includes('/search/'))
-    const mapFilters = parseCapturedBody(req).query.filters.map_filters?.filters
-    // Only tier is sent; quantity map_filters are commented out in searchWaystonesByRegex.
-    expect(mapFilters).toEqual({ map_tier: { min: 14, max: 14 } })
+  describe('waystone properties', () => {
+    afterEach(() => _setIndexedEndgameKeysForTests(null))
+
+    const NO_QUANTITIES = {
+      packSize: null,
+      monsterEffectiveness: null,
+      monsterRarity: null,
+      itemRarity: null,
+      dropChance: null,
+    }
+    const searchFilters = async (
+      quantities: Parameters<typeof searchWaystonesByRegex>[6],
+      extra: Partial<Parameters<typeof searchWaystonesByRegex>[5]> = {},
+    ) => {
+      capturedRequests.length = 0
+      // One search per 5s otherwise, and some tests here run two.
+      _resetRateLimitsForTests()
+      await searchWaystonesByRegex(
+        'Standard',
+        14,
+        [],
+        [],
+        'any',
+        { corrupted: false, uncorrupted: false, delirious: false, anyPack: false, ...extra },
+        quantities,
+        'any',
+        'exalted_divine',
+        true,
+      )
+      return parseCapturedBody(capturedRequests.find((r) => r.url.includes('/search/'))).query.filters
+    }
+
+    it('sends the Quantity & yield minimums, leaving out unset ones', async () => {
+      const all = { packSize: 30, monsterEffectiveness: 40, monsterRarity: 25, itemRarity: 50, dropChance: 100 }
+      expect((await searchFilters(all)).map_filters?.filters).toEqual({
+        map_tier: { min: 14, max: 14 },
+        map_packsize: { min: 30 },
+        map_magic_monsters: { min: 40 },
+        map_rare_monsters: { min: 25 },
+        map_iir: { min: 50 },
+        map_bonus: { min: 100 },
+      })
+      expect((await searchFilters({ ...NO_QUANTITIES, packSize: 0, itemRarity: 20 })).map_filters?.filters).toEqual({
+        map_tier: { min: 14, max: 14 },
+        map_iir: { min: 20 },
+      })
+    })
+
+    it('leaves out a property trade no longer indexes', async () => {
+      _setIndexedEndgameKeysForTests(['map.map_iir'])
+      const filters = await searchFilters(
+        { ...NO_QUANTITIES, packSize: 30, itemRarity: 50 },
+        { revives: { min: 2, max: 4 } },
+      )
+      expect(filters.map_filters?.filters).toEqual({ map_tier: { min: 14, max: 14 }, map_iir: { min: 50 } })
+    })
+
+    it.each([
+      [
+        { min: 2, max: 4 },
+        { min: 2, max: 4 },
+      ],
+      [
+        { min: 0, max: 0 },
+        { min: 0, max: 0 },
+      ],
+      // The full span and an inverted range are no-ops in the regex too.
+      [{ min: 0, max: 6 }, undefined],
+      [{ min: 4, max: 2 }, undefined],
+    ])('revives %o sends %o', async (revives, expected) => {
+      expect((await searchFilters(NO_QUANTITIES, { revives })).map_filters?.filters.map_revives).toEqual(expected)
+    })
+
+    it('narrows by rarity only when exactly one is ticked', async () => {
+      const one = await searchFilters(NO_QUANTITIES, { rarity: { normal: false, magic: true, rare: false } })
+      expect(one.type_filters.filters.rarity).toEqual({ option: 'magic' })
+      const two = await searchFilters(NO_QUANTITIES, { rarity: { normal: false, magic: true, rare: true } })
+      expect(two.type_filters.filters.rarity).toBeUndefined()
+    })
   })
 
   it('empty texts produce the empty and stats group fallback', async () => {
@@ -3055,8 +3245,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       [],
       'any',
-      {},
-      {},
       {
         corrupted: false,
         uncorrupted: false,
@@ -3084,8 +3272,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       ['#% increased Monster Damage'],
       'any',
-      {},
-      {},
       { corrupted: false, uncorrupted: false, delirious: true, anyPack: false },
       { packSize: null, monsterEffectiveness: null, monsterRarity: null, itemRarity: null, dropChance: null },
       'any',
@@ -3110,8 +3296,6 @@ describe('searchWaystonesByRegex', () => {
       [],
       ['#% increased Monster Damage'],
       'all',
-      {},
-      {},
       { corrupted: false, uncorrupted: false, delirious: true, anyPack: false },
       { packSize: null, monsterEffectiveness: null, monsterRarity: null, itemRarity: null, dropChance: null },
       'any',
@@ -3125,6 +3309,52 @@ describe('searchWaystonesByRegex', () => {
         (g) => g.type === 'and' && (g.filters?.length ?? 0) === 1 && g.filters?.[0]?.id === 'explicit.stat_delir',
       ),
     ).toBe(true)
+  })
+
+  it('sends a set minimum for wanted and avoided mods', async () => {
+    _setStatEntriesForTests([
+      { id: 'explicit.stat_dmg', text: '#% increased Monster Damage', type: 'explicit' },
+      { id: 'explicit.stat_res', text: '#% maximum Player Resistances', type: 'explicit' },
+      { id: 'explicit.stat_cdr', text: 'Players have #% more Cooldown Recovery Rate', type: 'explicit' },
+      { id: 'explicit.stat_curse', text: '#% less effect of Curses on Monsters', type: 'explicit' },
+    ])
+    await searchWaystonesByRegex(
+      'Standard',
+      14,
+      [
+        { text: '-#% maximum Player Resistances', min: 7 },
+        { text: 'Players have #% less Cooldown Recovery Rate', min: 20 },
+      ],
+      [
+        { text: '#% increased Monster Damage', min: 15 },
+        { text: '#% less effect of Curses on Monsters', min: 30 },
+      ],
+      'any',
+      { corrupted: false, uncorrupted: false, delirious: false, anyPack: false },
+      { packSize: null, monsterEffectiveness: null, monsterRarity: null, itemRarity: null, dropChance: null },
+      'any',
+      'exalted_divine',
+      true,
+    )
+    const body = parseCapturedBody(capturedRequests.find((r) => r.url.includes('/search/')))
+    expect(body.query.stats).toEqual([
+      {
+        type: 'not',
+        filters: [
+          // Trade stores these two as negative rolls, so "at least 7" is a max of -7.
+          { id: 'explicit.stat_res', value: { max: -7 } },
+          { id: 'explicit.stat_cdr', value: { max: -20 } },
+        ],
+      },
+      {
+        type: 'count',
+        filters: [
+          { id: 'explicit.stat_dmg', value: { min: 15 } },
+          { id: 'explicit.stat_curse', value: { min: 30 } },
+        ],
+        value: { min: 1 },
+      },
+    ])
   })
 })
 
@@ -3143,7 +3373,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       ['20% increased Pack Size in Map'],
       'any',
-      {},
       { normal: false, magic: true, rare: false },
       {},
       { enabled: false, value: 1 },
@@ -3173,7 +3402,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       ['#% increased Quantity of Wombgifts found in Map'],
       'any',
-      {},
       { normal: false, magic: false, rare: false },
       {},
       { enabled: false, value: 1 },
@@ -3194,7 +3422,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       [],
       'any',
-      {},
       { normal: false, magic: true, rare: false },
       { breach: true },
       { enabled: false, value: 1 },
@@ -3212,7 +3439,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       [],
       'any',
-      {},
       { normal: false, magic: true, rare: false },
       { breach: true, delirium: true },
       { enabled: false, value: 1 },
@@ -3230,7 +3456,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       [],
       'any',
-      {},
       { normal: false, magic: false, rare: false },
       {},
       { enabled: false, value: 1 },
@@ -3248,7 +3473,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       [],
       'any',
-      {},
       { normal: false, magic: false, rare: true },
       {},
       { enabled: false, value: 1 },
@@ -3266,7 +3490,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       [],
       'any',
-      {},
       { normal: false, magic: false, rare: false },
       { abyss: true },
       { enabled: false, value: 1 },
@@ -3283,7 +3506,6 @@ describe('searchTabletsByRegex', () => {
       'Standard',
       [],
       'any',
-      {},
       { normal: false, magic: false, rare: false },
       { temple: true },
       { enabled: false, value: 1 },
@@ -3293,6 +3515,183 @@ describe('searchTabletsByRegex', () => {
     )
     const body = parseCapturedBody(capturedRequests.find((r) => r.url.includes('/search/')))
     expect(body.query.type).toBe('Temple Tablet')
+  })
+
+  it('expedition type flag maps to the Expedition Tablet base name', async () => {
+    await searchTabletsByRegex(
+      'Standard',
+      [],
+      'any',
+      { normal: false, magic: false, rare: false },
+      { expedition: true },
+      { enabled: false, value: 1 },
+      'any',
+      'exalted_divine',
+      true,
+    )
+    const body = parseCapturedBody(capturedRequests.find((r) => r.url.includes('/search/')))
+    expect(body.query.type).toBe('Expedition Tablet')
+  })
+
+  it('minimum uses is a required filter, separate from the any-of mod group', async () => {
+    await searchTabletsByRegex(
+      'Standard',
+      ['20% increased Pack Size in Map'],
+      'any',
+      { normal: false, magic: false, rare: false },
+      {},
+      { enabled: true, value: 10 },
+      'any',
+      'exalted_divine',
+      true,
+    )
+    const body = parseCapturedBody(capturedRequests.find((r) => r.url.includes('/search/')))
+    expect(body.query.stats).toEqual([
+      { type: 'count', filters: [{ id: 'explicit.stat_2017682521', value: {} }], value: { min: 1 } },
+      { type: 'and', filters: [{ id: 'pseudo.pseudo_number_of_uses_remaining', value: { min: 10 } }] },
+    ])
+  })
+
+  it('unticked minimum uses sends no uses filter', async () => {
+    await searchTabletsByRegex(
+      'Standard',
+      [],
+      'any',
+      { normal: false, magic: false, rare: false },
+      {},
+      { enabled: false, value: 10 },
+      'any',
+      'exalted_divine',
+      true,
+    )
+    const body = parseCapturedBody(capturedRequests.find((r) => r.url.includes('/search/')))
+    expect(body.query.stats).toEqual([{ type: 'and', filters: [] }])
+  })
+
+  const searchWants = async (wants: Parameters<typeof searchTabletsByRegex>[1]) => {
+    await searchTabletsByRegex(
+      'Standard',
+      wants,
+      'all',
+      { normal: false, magic: false, rare: false },
+      {},
+      { enabled: false, value: 1 },
+      'any',
+      'exalted_divine',
+      true,
+    )
+    return parseCapturedBody(capturedRequests.find((r) => r.url.includes('/search/'))).query.stats
+  }
+
+  it('sends each mod its own minimum', async () => {
+    _setStatEntriesForTests([
+      { id: 'explicit.stat_2065500219', text: 'Monsters have #% increased Effectiveness', type: 'explicit' },
+      { id: 'explicit.stat_2017682521', text: '#% increased Pack Size in Map', type: 'explicit' },
+    ])
+    expect(
+      await searchWants([
+        { text: '#% increased Pack Size in Map' },
+        { text: 'Monsters have #% increased Effectiveness', min: 15 },
+      ]),
+    ).toEqual([
+      {
+        type: 'and',
+        filters: [
+          { id: 'explicit.stat_2017682521', value: {} },
+          { id: 'explicit.stat_2065500219', value: { min: 15 } },
+        ],
+      },
+    ])
+  })
+
+  it('turns the minimum of a mod trade stores as a negative roll into a max', async () => {
+    _setStatEntriesForTests([
+      {
+        id: 'explicit.stat_2282052746',
+        text: 'Rerolling Favours at Ritual Altars in Area costs #% increased Tribute',
+        type: 'explicit',
+      },
+      { id: 'explicit.stat_3350944114', text: 'Delirium Fog in Area dissipates #% faster', type: 'explicit' },
+    ])
+    expect(
+      await searchWants([
+        { text: 'Rerolling Favours at Ritual Altars in Map costs #% reduced Tribute', min: 25 },
+        { text: 'Delirium Fog in Map dissipates #% slower', min: 22 },
+      ]),
+    ).toEqual([
+      {
+        type: 'and',
+        filters: [
+          { id: 'explicit.stat_2282052746', value: { max: -25 } },
+          { id: 'explicit.stat_3350944114', value: { max: -22 } },
+        ],
+      },
+    ])
+  })
+
+  it('searches the numbered encounter mods on the Overseer stat, which holds the rolls of 2', async () => {
+    expect(
+      await searchWants([
+        { text: 'Map contains # additional Shrines', min: 2 },
+        { text: 'Map contains # additional Strongboxes', min: 2 },
+        { text: 'Map contains # additional Essences', min: 2 },
+        { text: 'Map contains # additional Azmeri Spirits', min: 2 },
+        // Separate rows for the mods every tablet type can roll: these keep the regular stat.
+        { text: 'Map contains an additional Shrine' },
+        { text: 'Map contains # additional Azmeri Spirit' },
+      ]),
+    ).toEqual([
+      {
+        type: 'and',
+        filters: [
+          { id: 'explicit.stat_3042527515', value: { min: 2 } },
+          { id: 'explicit.stat_3040603554', value: { min: 2 } },
+          { id: 'explicit.stat_2162684861', value: { min: 2 } },
+          { id: 'explicit.stat_775597083', value: { min: 2 } },
+          { id: 'explicit.stat_1468737867', value: {} },
+          { id: 'explicit.stat_358129101', value: {} },
+        ],
+      },
+    ])
+  })
+
+  it('finds mods whose trade text hard-codes the number', async () => {
+    _setStatEntriesForTests([
+      { id: 'explicit.stat_relic', text: 'Expeditions contain 1 Vaal Relic in Map', type: 'explicit' },
+      {
+        id: 'explicit.stat_stabilised',
+        text: 'Unstable Breaches in Map spawn an additional Rare Monster when Stabilised',
+        type: 'explicit',
+      },
+      {
+        id: 'explicit.stat_runic',
+        text: 'The first unearthed Runic Monster will be a Rare Monster in Map',
+        type: 'explicit',
+      },
+      {
+        id: 'explicit.stat_pit',
+        text: 'Abyssal Monsters have #% increased Effectiveness for each closed Pit, up to 100%',
+        type: 'explicit',
+      },
+    ])
+    expect(
+      await searchWants([
+        { text: 'Expeditions contain # Vaal Relics in Map', min: 2 },
+        { text: 'Unstable Breaches in Map spawn # additional Rare Monsters when Stabilised', min: 2 },
+        { text: 'The first # unearthed Runic Monsters will be Rare Monsters in Map', min: 2 },
+        { text: 'Abyssal Monsters have #% increased Effectiveness for each closed Pit, up to #%', min: 10 },
+      ]),
+    ).toEqual([
+      {
+        type: 'and',
+        filters: [
+          { id: 'explicit.stat_relic', value: { min: 2 } },
+          { id: 'explicit.stat_stabilised', value: { min: 2 } },
+          { id: 'explicit.stat_runic', value: { min: 2 } },
+          { id: 'explicit.stat_pit', value: { min: 10 } },
+        ],
+      },
+    ])
   })
 })
 
@@ -3798,6 +4197,39 @@ describe('searchTrade mercenary warrant handling', () => {
     )
   })
 
+  it('reports the build, the scoped skill head and its support as sent when logged in', async () => {
+    const { result } = await warrantSearch(
+      [
+        buildChip,
+        skillChip(BLADEFALL, 'Bladefall', false),
+        supportChip(BRUTALITY, 'Brutality', BLADEFALL),
+        skillChip(TRARTHUS, 'Trarthus', false),
+      ],
+      { loggedIn: true },
+    )
+
+    // The unticked Bladefall row still heads the group its support needs; Trarthus is left out.
+    expect(result.sentFilterIndexes).toEqual([0, 1, 2])
+  })
+
+  it('reports an unscoped support as sent when logged out (it still filters, item-wide)', async () => {
+    const { result } = await warrantSearch(
+      [skillChip(BLADEFALL, 'Bladefall'), supportChip(BRUTALITY, 'Brutality', BLADEFALL)],
+      {
+        loggedIn: false,
+      },
+    )
+
+    expect(result.loginRequiredMercenaryIds).toEqual([BRUTALITY])
+    expect(result.sentFilterIndexes).toEqual([0, 1])
+  })
+
+  it('reports an unknown build as not sent', async () => {
+    const { result } = await warrantSearch([{ ...buildChip, text: 'Chronomancer' }])
+
+    expect(result.sentFilterIndexes).toEqual([])
+  })
+
   it('leaves disabled skill and support rows out of the query', async () => {
     const body = await warrantSearchBody([
       buildChip,
@@ -3996,5 +4428,157 @@ describe('searchTrade plain originator map NOT Elder influence (#556)', () => {
     const req = capturedRequests.find((r) => r.url.includes('/search/'))
     const body = parseCapturedBody(req)
     expect(body.query.stats.find((g) => g.type === 'not')).toBeUndefined()
+  })
+})
+
+describe('trade login', () => {
+  afterEach(() => {
+    setOnTradeLoginChange(null)
+    setTradeAuthCookie(null)
+  })
+
+  it('reports a change only when logging in or out, after the new value counts', () => {
+    const seen: boolean[] = []
+    setOnTradeLoginChange(() => seen.push(hasTradeLogin()))
+    setTradeAuthCookie(null)
+    setTradeAuthCookie('session-1')
+    setTradeAuthCookie('session-1')
+    setTradeAuthCookie('session-2')
+    setTradeAuthCookie(null)
+    setTradeAuthCookie(null)
+    expect(seen).toEqual([true, false])
+  })
+
+  it('a listener that throws does not break the login', () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    setOnTradeLoginChange(() => {
+      throw new Error('window gone')
+    })
+    expect(() => setTradeAuthCookie('session-1')).not.toThrow()
+    expect(hasTradeLogin()).toBe(true)
+    expect(err).toHaveBeenCalledTimes(1)
+    err.mockRestore()
+  })
+})
+
+describe('sendListingAction (Travel to Hideout / Direct Whisper)', () => {
+  beforeEach(() => {
+    capturedRequests.length = 0
+    mockFetchBody = null
+    mockWhisperBodies = []
+    _resetRateLimitsForTests()
+    _resetListingActionsForTests()
+    setTradeAuthCookie('logged-in-session')
+  })
+  afterEach(() => setTradeAuthCookie(null))
+
+  function listing(id: string, extra: Record<string, unknown>) {
+    return { id, listing: { account: { name: 'A' }, price: { amount: 1, currency: 'divine' }, ...extra } }
+  }
+
+  async function fetchListings(...entries: ReturnType<typeof listing>[]): Promise<void> {
+    mockFetchBody = JSON.stringify({ result: entries })
+    await fetchMoreListings(
+      'query-id',
+      entries.map((e) => e.id),
+    )
+    capturedRequests.length = 0
+  }
+
+  const whisperPosts = () => capturedRequests.filter((r) => r.url.endsWith('/whisper'))
+
+  it("posts an instant listing's hideout token the way the trade site does", async () => {
+    await fetchListings(listing('h1', { fee: 5, hideout_token: 'token-h1' }))
+    expect(await sendListingAction('h1')).toEqual({ status: 'success' })
+    expect(whisperPosts()).toHaveLength(1)
+    const [post] = whisperPosts()
+    expect(post.method).toBe('POST')
+    expect(JSON.parse(post.body ?? '')).toEqual({ token: 'token-h1' })
+    expect(post.headers?.['X-Requested-With']).toBe('XMLHttpRequest')
+    expect(post.headers?.Cookie).toBe('POESESSID=logged-in-session')
+  })
+
+  it("posts an in-person listing's whisper token", async () => {
+    await fetchListings(listing('w1', { whisper: '@A hi', whisper_token: 'token-w1' }))
+    expect(await sendListingAction('w1')).toEqual({ status: 'success' })
+    expect(JSON.parse(whisperPosts()[0].body ?? '')).toEqual({ token: 'token-w1' })
+  })
+
+  it('asks for a second click on an in-demand listing and sends the continue token with it', async () => {
+    await fetchListings(listing('h2', { fee: 5, hideout_token: 'token-h2' }))
+    mockWhisperBodies = ['{"continue":"continue-1"}', '{"success":true}']
+    expect(await sendListingAction('h2')).toEqual({ status: 'in-demand' })
+    // The second click comes later; don't sit out the seed bucket's 5s window here.
+    _resetRateLimitsForTests()
+    expect(await sendListingAction('h2')).toEqual({ status: 'success' })
+    expect(whisperPosts().map((r) => JSON.parse(r.body ?? ''))).toEqual([
+      { token: 'token-h2' },
+      { token: 'token-h2', continue: 'continue-1' },
+    ])
+  })
+
+  it("passes GGG's error message through", async () => {
+    await fetchListings(listing('h3', { fee: 5, hideout_token: 'token-h3' }))
+    mockWhisperBodies = ['{"error":{"code":1,"message":"Resource not found"}}']
+    expect(await sendListingAction('h3')).toEqual({ status: 'failed', message: 'Resource not found' })
+  })
+
+  it('hands a stale or foreign token to the fallback and forgets it', async () => {
+    await fetchListings(listing('h5', { fee: 5, hideout_token: 'token-h5' }))
+    mockWhisperBodies = ['{"error":{"code":8,"message":"Unauthorized"}}']
+    expect(await sendListingAction('h5')).toBeNull()
+    _resetRateLimitsForTests()
+    // Forgotten: the next click goes straight to the fallback without another POST.
+    expect(await sendListingAction('h5')).toBeNull()
+    expect(whisperPosts()).toHaveLength(1)
+  })
+
+  // The same code as a stale token, but the token is fine: the hidden trade page would be refused too.
+  it("passes on that the seller's league needs you online, and keeps the token for the next click", async () => {
+    await fetchListings(listing('h8', { fee: 5, hideout_token: 'token-h8' }))
+    mockWhisperBodies = [
+      '{"error":{"code":2,"message":"Invalid query; You must be online in the same league as the seller in order to secure and purchase the item"}}',
+      '{"success":true}',
+    ]
+    expect(await sendListingAction('h8')).toEqual({
+      status: 'failed',
+      message: 'You must be online in the same league as the seller in order to secure and purchase the item',
+    })
+    _resetRateLimitsForTests()
+    expect(await sendListingAction('h8')).toEqual({ status: 'success' })
+  })
+
+  it('still hands any other invalid query to the fallback', async () => {
+    await fetchListings(listing('h9', { fee: 5, hideout_token: 'token-h9' }))
+    mockWhisperBodies = ['{"error":{"code":2,"message":"Invalid query"}}']
+    expect(await sendListingAction('h9')).toBeNull()
+  })
+
+  it('drops a continue token when a refetch brings a new action token', async () => {
+    await fetchListings(listing('h6', { fee: 5, hideout_token: 'token-old' }))
+    mockWhisperBodies = ['{"continue":"continue-old"}']
+    expect(await sendListingAction('h6')).toEqual({ status: 'in-demand' })
+    _resetRateLimitsForTests()
+    await fetchListings(listing('h6', { fee: 5, hideout_token: 'token-new' }))
+    expect(await sendListingAction('h6')).toEqual({ status: 'success' })
+    expect(JSON.parse(whisperPosts()[0].body ?? '')).toEqual({ token: 'token-new' })
+  })
+
+  it('turns a non-JSON answer into a readable failure', async () => {
+    await fetchListings(listing('h7', { fee: 5, hideout_token: 'token-h7' }))
+    mockWhisperBodies = ['<html>Just a moment...</html>']
+    expect(await sendListingAction('h7')).toEqual({
+      status: 'failed',
+      message: 'The trade site sent an unexpected answer',
+    })
+  })
+
+  it('leaves listings without a token, or a dropped login, to the fallback', async () => {
+    await fetchListings(listing('p1', { fee: 5 }), listing('h4', { fee: 5, hideout_token: 'token-h4' }))
+    expect(await sendListingAction('p1')).toBeNull()
+    expect(await sendListingAction('never-fetched')).toBeNull()
+    setTradeAuthCookie(null)
+    expect(await sendListingAction('h4')).toBeNull()
+    expect(whisperPosts()).toHaveLength(0)
   })
 })

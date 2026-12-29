@@ -7,6 +7,7 @@
  */
 
 import type { FilterBlock, FilterListEntry, RemovalPreview } from '@shared/contracts/items'
+import type { FilterSyncStatus } from '@shared/filter-sync'
 import type { HistoryEntry, FilterChange, FilterVersion } from '@shared/contracts/history'
 
 // ── Filter files ──────────────────────────────────────────────────────────────
@@ -85,8 +86,9 @@ export function removeItemFromTier(
 export function hideItem(
   baseType: string,
   itemJson: string,
+  maxStack?: number,
 ): Promise<{ ok: boolean; error?: string; hiddenIn?: string; removedFrom?: string[] }> {
-  return window.api.hideItem(baseType, itemJson)
+  return window.api.hideItem(baseType, itemJson, maxStack)
 }
 
 export function previewFallThrough(blockIndex: number, itemJson: string): Promise<RemovalPreview> {
@@ -178,8 +180,12 @@ export function checkForOnlineUpdate(): Promise<{ ok: boolean; error?: string }>
   return window.api.checkForOnlineUpdate()
 }
 
-export function getOnlineSyncStatus(): Promise<{ hasOnlineSource: boolean }> {
+export function getOnlineSyncStatus(): Promise<FilterSyncStatus> {
   return window.api.getOnlineSyncStatus()
+}
+
+export function onOnlineSyncState(cb: (status: FilterSyncStatus) => void): () => void {
+  return window.api.onOnlineSyncState(cb)
 }
 
 export function getFilterResetAvailability(): Promise<{ canReset: boolean }> {

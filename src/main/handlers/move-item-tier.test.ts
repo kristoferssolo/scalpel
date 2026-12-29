@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const MOCK_USER_DATA = vi.hoisted(() =>
   require('node:path').join(require('node:os').tmpdir(), `scalpel-move-${Date.now()}`),
@@ -11,11 +11,13 @@ vi.mock('electron', () => ({
   app: { getPath: vi.fn(() => MOCK_USER_DATA) },
   ipcMain: { handle: vi.fn(), on: vi.fn() },
 }))
-vi.mock('../evaluation', () => ({ evaluateAndSend: vi.fn() }))
+vi.mock('../evaluation', () => ({ evaluateAndSend: vi.fn(), applyZoneAreaLevel: (item: unknown) => item }))
 vi.mock('../overlay', () => ({ reloadFilterInGame: vi.fn() }))
 
 import { ipcMain } from 'electron'
 import { getIntents, loadIntents } from '../filter/intent-recorder'
+import { replayIntents } from '../filter/intent-replay'
+import { renderFilterSelective } from '../filter/writer'
 import { loadFilter } from '../filter-state'
 import { register } from './editing'
 
@@ -178,6 +180,108 @@ describe('move-item-tier', () => {
   })
 })
 
+/** An item two tiers name, moved through the second one and out again. */
+const TWICE_NAMED = [
+  'Show # $type->currency $tier->t1',
+  '\tBaseType == "Divine Orb" "Chaos Orb"',
+  '',
+  'Show # $type->currency $tier->t2',
+  '\tBaseType == "Orb of Alchemy" "Chaos Orb"',
+  '',
+  'Show # $type->currency $tier->t3',
+  '\tBaseType == "Orb of Fusing"',
+  '',
+]
+
+describe('moves through a tier that already named the base survive a sync', () => {
+  const chaos = itemJson({ itemClass: 'Stackable Currency', baseType: 'Chaos Orb' })
+
+  for (const channel of ['move-item-tier', 'batch-move-item-tier']) {
+    it(channel, () => {
+      const path = writeFilter(TWICE_NAMED)
+      loadFilter(path)
+      loadIntents(path, 'test')
+      const move = handlerFor(channel, path)
+      const base = channel === 'move-item-tier' ? 'Chaos Orb' : ['Chaos Orb']
+
+      expect(move(null, base, 0, 1, chaos).ok).toBe(true)
+      expect(move(null, base, 1, 2, chaos).ok).toBe(true)
+
+      const replay = replayIntents(TWICE_NAMED.join('\n'), path, getIntents(), { forceApply: true })
+      const { content } = renderFilterSelective(replay.filter, replay.modifiedBlocks, replay.removedBlocks)
+      expect(replay.conflicts).toEqual([])
+      expect(content).toBe(readFileSync(path, 'utf-8'))
+      expect(content.match(/"Chaos Orb"/g)).toHaveLength(1)
+    })
+  }
+})
+
+describe('moving a base on from a Hide tier that already named it', () => {
+  const lines = [
+    'Show # $type->currency $tier->t1',
+    '\tBaseType == "Divine Orb" "Chaos Orb"',
+    '',
+    'Hide # $type->currency $tier->hidden',
+    '\tBaseType == "Scroll of Wisdom" "Chaos Orb"',
+    '',
+    'Show # $type->currency $tier->t3',
+    '\tBaseType == "Orb of Fusing"',
+    '',
+    'Show # $type->currency $tier->restex',
+    '\tClass "Stackable Currency"',
+    '',
+  ]
+  const chaos = itemJson({ itemClass: 'Stackable Currency', baseType: 'Chaos Orb', rarity: 'Normal', stackSize: 1 })
+
+  // Both edits land in the same millisecond, so only the order they were recorded in tells them apart.
+  beforeEach(() => void vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000))
+  afterEach(() => void vi.mocked(Date.now).mockRestore())
+
+  for (const [label, maxStack] of [
+    ['hidden outright', undefined],
+    ['hidden by stack size', Infinity],
+  ] as const) {
+    it(`survives a sync when it was ${label}`, () => {
+      const path = writeFilter(lines)
+      loadFilter(path)
+      loadIntents(path, 'test')
+
+      expect(handlerFor('hide-item', path)(null, 'Chaos Orb', chaos, maxStack)).toMatchObject({ ok: true })
+      expect(handlerFor('move-item-tier', path)(null, 'Chaos Orb', 1, 2, chaos).ok).toBe(true)
+
+      const replay = replayIntents(lines.join('\n'), path, getIntents(), { forceApply: true })
+      const { content } = renderFilterSelective(replay.filter, replay.modifiedBlocks, replay.removedBlocks)
+      expect(replay.conflicts).toEqual([])
+      expect(content).toBe(readFileSync(path, 'utf-8'))
+      expect(content.match(/"Chaos Orb"/g)).toHaveLength(1)
+    })
+  }
+})
+
+describe('moving the only base a tier names', () => {
+  it('keeps that tier after a sync, as the live edit did', () => {
+    const lines = [
+      'Show # $type->currency $tier->t1',
+      '\tBaseType == "Divine Orb"',
+      '',
+      'Show # $type->currency $tier->t2',
+      '\tBaseType == "Chaos Orb"',
+      '',
+    ]
+    const path = writeFilter(lines)
+    loadFilter(path)
+    loadIntents(path, 'test')
+    const chaos = itemJson({ itemClass: 'Stackable Currency', baseType: 'Chaos Orb' })
+    expect(handlerFor('move-item-tier', path)(null, 'Chaos Orb', 1, 0, chaos).ok).toBe(true)
+
+    const replay = replayIntents(lines.join('\n'), path, getIntents(), { forceApply: true })
+    const { content } = renderFilterSelective(replay.filter, replay.modifiedBlocks, replay.removedBlocks)
+    expect(replay.conflicts).toEqual([])
+    expect(content).toBe(readFileSync(path, 'utf-8'))
+    expect(content).toContain('$tier->t2')
+  })
+})
+
 describe('batch-move-item-tier', () => {
   it('leaves behind the base its source tier cannot give up, and says so', () => {
     const path = writeFilter([
@@ -206,5 +310,60 @@ describe('batch-move-item-tier', () => {
     expect(result.stranded).toEqual(['Chaos Orb'])
     // The source keeps a name, so it never widens to "every stackable currency".
     expect(readFileSync(path, 'utf-8')).toContain('BaseType == "Chaos Orb"')
+  })
+})
+
+const CATCH_ALL = [
+  'Show # $type->rares $tier->crafting',
+  '\tRarity Rare',
+  '\tBaseType == "Riveted Boots" "Steel Kite Shield"',
+  '',
+  'Show # $type->uniques $tier->t1',
+  '\tRarity Unique',
+  '\tBaseType == "Glorious Plate"',
+  '',
+  'Hide # $type->uniques $tier->hideable',
+  '\tRarity Unique',
+  '\tBaseType == "Coral Amulet"',
+  '',
+  'Hide # $type->hidelayer $tier->outdatedlevelflaska',
+  '\tQuality 0',
+  '\tClass == "Life Flasks" "Mana Flasks"',
+  '\tBaseType "Large" "Medium" "Small"',
+  '',
+  'Hide # $type->hidelayer $tier->final',
+  '\tClass "Life Flasks" "Mana Flasks" "Hybrid Flasks" "Shields"',
+  '\tSetFontSize 18',
+  '',
+]
+
+describe('move-item-tier off a catch-all (#595)', () => {
+  it('adds the unique to the tier, leaves the catch-all alone, and survives a sync', () => {
+    const path = writeFilter(CATCH_ALL)
+    loadFilter(path)
+    loadIntents(path, 'test')
+
+    const result = handlerFor('move-item-tier', path)(
+      null,
+      'Steel Kite Shield',
+      4,
+      1,
+      itemJson({ itemClass: 'Shields', baseType: 'Steel Kite Shield', rarity: 'Unique' }),
+    )
+
+    expect(result.ok).toBe(true)
+    const upstream = CATCH_ALL.join('\n')
+    expect(readFileSync(path, 'utf-8')).toBe(
+      upstream.replace('BaseType == "Glorious Plate"', 'BaseType == "Glorious Plate" "Steel Kite Shield"'),
+    )
+
+    // The base is also named by an unrelated rares tier. Replayed as a move, it
+    // would be mistaken for an upstream retier and reported as a conflict.
+    const replay = replayIntents(upstream, path, getIntents())
+    expect(replay.conflicts).toEqual([])
+    const bases = (i: number): string[] | undefined =>
+      replay.filter.blocks[i].conditions.find((c) => c.type === 'BaseType')?.values
+    expect(bases(1)).toEqual(['Glorious Plate', 'Steel Kite Shield'])
+    expect(bases(0)).toEqual(['Riveted Boots', 'Steel Kite Shield'])
   })
 })

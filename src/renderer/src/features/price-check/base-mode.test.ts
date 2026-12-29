@@ -607,6 +607,29 @@ describe('isCraftingReadyState', () => {
   })
 })
 
+// Lament Amulet: the producer pre-checks its rolled skill and flags the row premium.
+describe('random granted skill row', () => {
+  const rows = [
+    f({ id: 'misc.basetype', type: 'misc', enabled: true }),
+    f({ id: 'misc.ilvl', type: 'misc', enabled: true }),
+    f({ id: 'skill.frost_shield', type: 'skill', enabled: true, premium: true }),
+  ]
+
+  it('stays ticked through every preset', () => {
+    for (const result of [
+      applyBaseModeToFilters(rows, 'Magic', false),
+      applyAllModsToFilters(rows, 'Magic', false),
+      applyCraftingReadyToFilters(rows, 'Magic', false),
+    ]) {
+      expect(result.find((r) => r.type === 'skill')?.enabled).toBe(true)
+    }
+  })
+
+  it('keeps the Crafting Ready chip highlighted', () => {
+    expect(isCraftingReadyState(applyCraftingReadyToFilters(rows, 'Magic', false), true)).toBe(true)
+  })
+})
+
 describe('applyAllModsToFilters', () => {
   it('enables every explicit, implicit, enchant and fractured row', () => {
     const input = [
@@ -710,6 +733,19 @@ describe('applyAllModsToFilters', () => {
     const out = applyAllModsToFilters(input, 'Unique', false)
     expect(out[0].enabled).toBe(true)
     expect(out[1].enabled).toBe(true)
+  })
+})
+
+describe('Level Requirement row', () => {
+  it.each([
+    ['Base', applyBaseModeToFilters],
+    ['All', applyAllModsToFilters],
+    ['Crafting Ready', applyCraftingReadyToFilters],
+  ])('%s keeps the producer state', (_preset, apply) => {
+    for (const enabled of [true, false]) {
+      const [row] = apply([f({ id: 'misc.req_level', type: 'gem', min: null, max: 60, enabled })], 'Magic', false)
+      expect(row).toMatchObject({ min: null, max: 60, enabled })
+    }
   })
 })
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { describe, it, expect } from 'vitest'
-import { render } from '@testing-library/react'
+import { describe, it, expect, vi } from 'vitest'
+import { fireEvent, render } from '@testing-library/react'
 import { getSearchTint, StatFilterRow } from './StatFilterRow'
 import type { StatFilter } from './types'
 
@@ -46,7 +46,7 @@ describe('getSearchTint', () => {
   })
 })
 
-describe('mod source badge (#565)', () => {
+describe('stat filter row', () => {
   const baseFilter: StatFilter = {
     id: 'explicit.stat_crit_multi',
     text: '+38% to Global Critical Strike Multiplier',
@@ -57,10 +57,11 @@ describe('mod source badge (#565)', () => {
     type: 'explicit',
   }
 
-  function renderRow(overrides: Partial<StatFilter> = {}) {
+  function renderRow(overrides: Partial<StatFilter> = {}, fadeUnchecked = true) {
     return render(
       <StatFilterRow
         f={{ ...baseFilter, ...overrides }}
+        fadeUnchecked={fadeUnchecked}
         i={0}
         rowIdx={0}
         toggleFilter={() => {}}
@@ -72,7 +73,62 @@ describe('mod source badge (#565)', () => {
     )
   }
 
-  it('shows the symbol without hovering the row', () => {
+  /** Drag the max box right by 6px and return the first value it emits. */
+  function firstMaxScrub(overrides: Partial<StatFilter> = {}): number {
+    const updateFilterMax = vi.fn()
+    const f = { ...baseFilter, ...overrides }
+    const row = render(
+      <StatFilterRow
+        f={f}
+        i={0}
+        rowIdx={0}
+        toggleFilter={() => {}}
+        updateFilterMin={() => {}}
+        updateFilterMax={updateFilterMax}
+        itemRarity="Rare"
+        onRowContextMenu={() => {}}
+      />,
+    )
+    fireEvent.mouseDown(row.getByRole('button', { name: /max/i }), { clientX: 100 })
+    fireEvent.mouseMove(window, { clientX: 106 })
+    fireEvent.mouseUp(window)
+    row.unmount()
+    return Number(updateFilterMax.mock.calls[0][1])
+  }
+
+  it('scrubs an empty max from the current roll', () => {
+    // 6px at magnitude 38 moves 2 steps.
+    expect(firstMaxScrub()).toBe(40)
+    expect(firstMaxScrub({ value: 6.5, min: 5.8 })).toBeCloseTo(6.9)
+    expect(firstMaxScrub({ value: -38, min: null })).toBe(-36)
+  })
+
+  it('scrubs an empty max from the min when it is above the roll', () => {
+    expect(firstMaxScrub({ min: 50 })).toBe(52)
+  })
+
+  it('scrubs a set max from its own value', () => {
+    expect(firstMaxScrub({ max: 60 })).toBe(62)
+  })
+
+  it('does not dim the controls of an unchecked filter', () => {
+    const unchecked = renderRow({ enabled: false })
+    const checkbox = unchecked.getByRole('checkbox')
+    expect(checkbox.parentElement?.style.opacity).toBe('')
+    expect(checkbox).not.toBeChecked()
+    unchecked.unmount()
+  })
+
+  it('keeps the modifier color when fading is turned off', () => {
+    const checked = renderRow()
+    const color = checked.getByText(baseFilter.text).parentElement!.style.color
+    expect(color).not.toBe('')
+    checked.unmount()
+    const unchecked = renderRow({ enabled: false }, false)
+    expect(unchecked.getByText(baseFilter.text).parentElement!.style.color).toBe(color)
+  })
+
+  it('shows the source symbol without hovering the row (#565)', () => {
     // The tier chip is hover-gated; the source badge must not be.
     const { container } = renderRow({ modSource: 'shaper' })
     expect(container.querySelector('img[title="Shaper mod"]')).not.toBeNull()

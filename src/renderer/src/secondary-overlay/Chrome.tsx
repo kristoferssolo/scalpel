@@ -1,6 +1,7 @@
 import { CloseSmall, FullScreen, Minus, Pin } from '@icon-park/react'
 import { useEffect, useState } from 'react'
 import appIcon from '../../../../resources/icon.png'
+import { m } from '@shared/paraglide/messages.js'
 
 interface ChromeProps {
   /** Static window title rendered next to the logo, inside the drag region.
@@ -34,6 +35,9 @@ interface ChromeProps {
   /** Right-edge twin of flushLeft, for cards mounted against the right side
    *  of the game window. */
   flushRight?: boolean
+  /** Drop the Scalpel logo from the header, for narrow cards where the title
+   *  needs the room (the regex remote pads). */
+  hideLogo?: boolean
 }
 
 /** Active-icon gold - matches ACTIVE_COLOR in the cheat-sheets header. */
@@ -68,7 +72,7 @@ function PinToggle(): JSX.Element | null {
   return (
     <button
       onClick={toggle}
-      title={pinned ? 'Unpin (Esc closes this window again)' : 'Pin: keep open when pressing Esc'}
+      title={pinned ? m.chrome_unpin() : m.chrome_pin()}
       className={`btn-ghost shrink-0 w-6 h-6 flex items-center justify-center ${pinned ? '' : 'text-text-dim hover:text-text'}`}
       style={
         {
@@ -103,6 +107,7 @@ export function Chrome({
   minimized,
   flushLeft,
   flushRight,
+  hideLogo,
 }: ChromeProps): JSX.Element {
   const noDrag = { WebkitAppRegion: 'no-drag' } as React.CSSProperties
   const drag = { WebkitAppRegion: 'drag' } as React.CSSProperties
@@ -117,7 +122,7 @@ export function Chrome({
         style={drag}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <img src={appIcon} alt="Scalpel" className="w-4 h-4 shrink-0" />
+          {!hideLogo && <img src={appIcon} alt="Scalpel" className="w-4 h-4 shrink-0" />}
           {title && <span className="text-text text-xs font-semibold truncate">{title}</span>}
           {headerContent && (
             <div className="flex gap-[6px] flex-wrap" style={noDrag}>
@@ -139,7 +144,7 @@ export function Chrome({
           {onMinimize && (
             <button
               onClick={onMinimize}
-              title={minimized ? 'Restore' : 'Minimize'}
+              title={minimized ? m.history_restore() : m.chrome_minimize()}
               className="btn-ghost text-text-dim hover:text-text shrink-0 w-6 h-6 flex items-center justify-center"
               style={{ ...noDrag, lineHeight: 0 }}
             >

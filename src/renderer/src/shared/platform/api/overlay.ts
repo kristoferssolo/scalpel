@@ -6,7 +6,7 @@
  * screens.
  */
 
-import type { OverlayData, Zone } from '@shared/contracts/items'
+import type { ItemView, OverlayData, Zone } from '@shared/contracts/items'
 
 export function closeOverlay(): void {
   window.api.closeOverlay()
@@ -14,7 +14,6 @@ export function closeOverlay(): void {
 
 export function getOverlayState(): Promise<{
   poeVersion: 1 | 2
-  windowLocal: boolean
   gameBounds: { gameWidth: number; gameHeight: number; sidebarWidth: number } | null
 }> {
   return window.api.getOverlayState()
@@ -70,7 +69,7 @@ export function saveOverlayState(state: Record<string, unknown>): void {
 
 // ── Events ────────────────────────────────────────────────────────────────────
 
-export function onOverlayData(cb: (data: OverlayData) => void): () => void {
+export function onOverlayData(cb: (data: OverlayData, view?: ItemView) => void): () => void {
   return window.api.onOverlayData(cb)
 }
 
@@ -96,6 +95,10 @@ export function onOpenView(cb: (view: string, tab?: string) => void): () => void
 
 export function onOverlayHide(cb: () => void): () => void {
   return window.api.onOverlayHide(cb)
+}
+
+export function reportOverlayHide(stage: 'received' | 'painted'): void {
+  window.api.reportOverlayHide(stage)
 }
 
 export function onSkipAnimation(cb: () => void): () => void {

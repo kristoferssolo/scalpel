@@ -1,19 +1,18 @@
 import { forwardRef, useLayoutEffect, useRef } from 'react'
 
 interface SisterShellProps {
-  /** CSS offsets inside the overlay canvas. Strings let the regular window
-   *  use viewport-relative CSS instead of reporting geometry back to main. */
-  left: number | string
-  top: number | string
-  width: number | string
+  /** CSS px offsets inside the overlay canvas. */
+  left: number
+  top: number
+  width: number
   /** Drag offset applied by the main panel so the sister follows it. */
   dragOffset?: { x: number; y: number }
   /** Multiplier to match the main panel's scale setting. */
   scale?: number
   /** Origin edge for the scale transform -- matches the main panel's mount side. */
   scaleOrigin?: 'top left' | 'top right'
-  /** Pre-scale max height. Falls back to a viewport-based bound if absent. */
-  maxHeight?: number | string
+  /** Pre-scale max height in CSS px. Falls back to a viewport-based bound if absent. */
+  maxHeight?: number
   /** React key for the inner animated element -- changing this re-triggers the slide. */
   animKey?: string
   children: React.ReactNode
@@ -52,7 +51,7 @@ export const SisterShell = forwardRef<HTMLDivElement, SisterShellProps>(function
   return (
     <div
       ref={ref}
-      className="absolute"
+      className="absolute readable-ui"
       style={{
         top,
         left,

@@ -1,10 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC_CHANNELS } from '@shared/contracts/ipc'
+import type { RegexTradeMod } from '@shared/contracts/regex'
+import type { FilterSyncStatus } from '@shared/filter-sync'
 import type { BugReportResult, RendererDiagnosticPayload } from '@shared/diagnostics'
-import type { PlatformSettingResult, PlatformSettingsPayload } from '@shared/contracts/platform-settings'
 import type {
   AppSettings,
   AuthResult,
+  TradeActionResult,
   FilterBlock,
   FilterChange,
   FilterListEntry,
@@ -16,6 +18,7 @@ import type {
   RadialOpenPayload,
   RadialPendingState,
   RemovalPreview,
+  ItemView,
   OverlayData,
   PoeProfileSummary,
   ProfileSettingKey,
@@ -33,9 +36,6 @@ export const api = {
   getSettings: (): Promise<RuntimeSettings> => ipcRenderer.invoke('get-settings'),
   setSetting: <K extends keyof AppSettings>(key: K, value: AppSettings[K]): Promise<void> =>
     ipcRenderer.invoke('set-setting', key, value),
-  getPlatformSettings: (): Promise<PlatformSettingsPayload> => ipcRenderer.invoke(IPC_CHANNELS.SETTINGS.GET_PLATFORM),
-  setPlatformSetting: (id: string, value: string): Promise<PlatformSettingResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS.SETTINGS.SET_PLATFORM, id, value),
   finishOnboarding: (): Promise<{ ok: true; restarting?: true; devRestartRequired?: true }> =>
     ipcRenderer.invoke('finish-onboarding'),
   setProfileSettingForGame: (
@@ -174,8 +174,9 @@ export const api = {
   hideItem: (
     baseType: string,
     itemJson: string,
+    maxStack?: number,
   ): Promise<{ ok: boolean; error?: string; hiddenIn?: string; removedFrom?: string[] }> =>
-    ipcRenderer.invoke('hide-item', baseType, itemJson),
+    ipcRenderer.invoke('hide-item', baseType, itemJson, maxStack),
   previewFallThrough: (blockIndex: number, itemJson: string): Promise<RemovalPreview> =>
     ipcRenderer.invoke('preview-fall-through', blockIndex, itemJson),
   batchMoveItemTier: (
@@ -238,7 +239,6 @@ export const api = {
   closeOverlay: (): void => ipcRenderer.send('close-overlay'),
   getOverlayState: (): Promise<{
     poeVersion: 1 | 2
-    windowLocal: boolean
     gameBounds: { gameWidth: number; gameHeight: number; sidebarWidth: number } | null
   }> => ipcRenderer.invoke('get-overlay-state'),
   getIconCache: (): Promise<Record<string, string>> => ipcRenderer.invoke('get-icon-cache'),
@@ -281,6 +281,8 @@ export const api = {
   regexRemoteApply: (presetId: string): void => ipcRenderer.send('regex-remote:apply', presetId),
   closeRegexRemote: (): void => ipcRenderer.send('regex-remote:close'),
   regexRemoteHandFocus: (): void => ipcRenderer.send('regex-remote:hand-focus'),
+  regexRemoteContentHeight: (px: number): void => ipcRenderer.send('regex-remote:content-height', px),
+  resetRegexRemotePositions: (): void => ipcRenderer.send('regex-remote:reset-positions'),
   regexRemoteMountState: (): Promise<boolean> => ipcRenderer.invoke('regex-remote:mount-state'),
   onRegexRemoteMountChanged: (cb: (flush: boolean) => void): (() => void) => {
     const handler = (_: Electron.IpcRendererEvent, flush: boolean): void => cb(flush)
@@ -345,8 +347,8 @@ export const api = {
   },
 
   // Event subscriptions
-  onOverlayData: (cb: (data: OverlayData) => void): (() => void) => {
-    const handler = (_: Electron.IpcRendererEvent, data: OverlayData): void => cb(data)
+  onOverlayData: (cb: (data: OverlayData, view?: ItemView) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, data: OverlayData, view?: ItemView): void => cb(data, view)
     ipcRenderer.on('overlay-data', handler)
     return () => ipcRenderer.removeListener('overlay-data', handler)
   },
@@ -380,10 +382,23 @@ export const api = {
     ipcRenderer.on('overlay-hide', handler)
     return () => ipcRenderer.removeListener('overlay-hide', handler)
   },
+  reportOverlayHide: (stage: 'received' | 'painted'): void => ipcRenderer.send('overlay-hide-progress', stage),
   onOverlayShow: (cb: () => void): (() => void) => {
     const handler = (): void => cb()
     ipcRenderer.on('overlay-show', handler)
     return () => ipcRenderer.removeListener('overlay-show', handler)
+  },
+  /** Whether the user can see the overlay. Unlike hide and show, an alt-tab changes it too. */
+  onOverlayOnScreen: (cb: (onScreen: boolean) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, onScreen: boolean): void => cb(onScreen)
+    ipcRenderer.on(IPC_CHANNELS.OVERLAY.ON_SCREEN_EVENT, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.OVERLAY.ON_SCREEN_EVENT, handler)
+  },
+  /** The pointer left the overlay's panel. The page's own leave event can get lost then. */
+  onOverlayPointerLeft: (cb: () => void): (() => void) => {
+    const handler = (): void => cb()
+    ipcRenderer.on(IPC_CHANNELS.OVERLAY.POINTER_LEFT_EVENT, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.OVERLAY.POINTER_LEFT_EVENT, handler)
   },
   onSettingUpdated: (cb: (key: string, value: unknown) => void): (() => void) => {
     const handler = (_: Electron.IpcRendererEvent, key: string, value: unknown): void => cb(key, value)
@@ -483,11 +498,6 @@ export const api = {
     ipcRenderer.on(IPC_CHANNELS.OVERLAY.PRICE_CHECK_OPEN_EVENT, handler)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.OVERLAY.PRICE_CHECK_OPEN_EVENT, handler)
   },
-  onFilterHotkeyOpen: (cb: () => void): (() => void) => {
-    const handler = (): void => cb()
-    ipcRenderer.on('filter-hotkey-open', handler)
-    return () => ipcRenderer.removeListener('filter-hotkey-open', handler)
-  },
   onGameSwitchPrompt: (cb: (target: 1 | 2) => void): (() => void) => {
     const handler = (_: Electron.IpcRendererEvent, target: 1 | 2): void => cb(target)
     ipcRenderer.on('game-switch-prompt', handler)
@@ -518,6 +528,7 @@ export const api = {
       }>
       league: string
       chaosPerDivine?: number
+      poe2ChaosPerDivine?: number
       divineGraph?: (number | null)[]
       unidCandidates?: Array<{ name: string; chaosValue: number }>
       sessionId: number
@@ -568,6 +579,7 @@ export const api = {
     remainingIds: string[]
     loginRequiredPseudoIds?: string[]
     loginRequiredMercenaryIds?: string[]
+    sentFilterIndexes?: number[]
   }> => ipcRenderer.invoke('trade-search', item, statFilters, searchOptions),
   bulkExchange: (
     itemName: string,
@@ -640,16 +652,16 @@ export const api = {
   }> => ipcRenderer.invoke('map-regex-trade', params),
   waystoneRegexTrade: (params: {
     tier: number
-    avoidTexts: string[]
-    wantTexts: string[]
+    avoidMods: RegexTradeMod[]
+    wantMods: RegexTradeMod[]
     wantMode: 'any' | 'all'
-    wantValues: Record<number, number>
-    avoidValues: Record<number, number>
     qualifiers: {
       corrupted: boolean
       uncorrupted: boolean
       delirious: boolean
       anyPack: boolean
+      rarity: { normal: boolean; magic: boolean; rare: boolean }
+      revives: { min: number; max: number }
     }
     quantities: {
       packSize: number | null
@@ -684,9 +696,8 @@ export const api = {
     remainingIds: string[]
   }> => ipcRenderer.invoke('waystone-regex-trade', params),
   tabletRegexTrade: (params: {
-    wantTexts: string[]
+    wantMods: RegexTradeMod[]
     wantMode: 'any' | 'all'
-    wantValues: Record<number, number>
     rarity: { normal: boolean; magic: boolean; rare: boolean }
     typeFlags: Record<string, boolean>
     uses: { enabled: boolean; value: number }
@@ -740,9 +751,9 @@ export const api = {
     }>
     remainingIds: string[]
   }> => ipcRenderer.invoke('fetch-more-listings', queryId, ids),
-  visitHideout: (queryId: string, listingId: string, league: string): Promise<void> =>
+  visitHideout: (queryId: string, listingId: string, league: string): Promise<TradeActionResult> =>
     ipcRenderer.invoke('visit-hideout', queryId, listingId, league),
-  whisperSeller: (queryId: string, listingId: string, league: string): Promise<void> =>
+  whisperSeller: (queryId: string, listingId: string, league: string): Promise<TradeActionResult> =>
     ipcRenderer.invoke('whisper-seller', queryId, listingId, league),
   poeLogin: (): Promise<void> => ipcRenderer.invoke('poe-login'),
   poeCheckAuth: (): Promise<AuthResult> => ipcRenderer.invoke('poe-check-auth'),
@@ -787,7 +798,12 @@ export const api = {
 
   // Online filter sync
   checkForOnlineUpdate: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('check-online-update'),
-  getOnlineSyncStatus: (): Promise<{ hasOnlineSource: boolean }> => ipcRenderer.invoke('online-sync-status'),
+  getOnlineSyncStatus: (): Promise<FilterSyncStatus> => ipcRenderer.invoke('online-sync-status'),
+  onOnlineSyncState: (cb: (status: FilterSyncStatus) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, status: FilterSyncStatus): void => cb(status)
+    ipcRenderer.on('online-sync-state', handler)
+    return () => ipcRenderer.removeListener('online-sync-state', handler)
+  },
   getFilterResetAvailability: (): Promise<{ canReset: boolean }> => ipcRenderer.invoke('filter-reset-availability'),
   resetFilterToOnline: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('reset-filter-to-online'),
   getFilterChanges: (): Promise<FilterChange[]> => ipcRenderer.invoke('get-filter-changes'),
@@ -803,6 +819,7 @@ export const api = {
       removed: number
     }
     conflicts?: Array<{ description: string; actionType: string }>
+    unresolved?: string[]
   }> => ipcRenderer.invoke('quick-update-filter'),
   mergeOnlineFilter: (
     onlineFilterName: string,
@@ -1082,6 +1099,7 @@ export const api = {
       defaultSize?: { width: number; height: number }
       defaultPosition?: { fracX: number; fracY: number }
       snapPositions?: { fracX: number; fracY: number }[]
+      focusOnOpen?: boolean
       mode?: 'window' | 'annotation'
       dismissOnEscape?: boolean
       dismissOnGameClick?: boolean
@@ -1125,10 +1143,6 @@ export const api = {
     ipcRenderer.invoke(IPC_CHANNELS.STREAM.DELETE_PROFILE),
   streamPairingCode: (): Promise<import('@shared/contracts/stream').PairingCodeResponse> =>
     ipcRenderer.invoke(IPC_CHANNELS.STREAM.PAIRING_CODE),
-  streamSetState: (
-    state: import('@shared/contracts/stream').ProfileState,
-  ): Promise<import('@shared/contracts/stream').StreamOverview> =>
-    ipcRenderer.invoke(IPC_CHANNELS.STREAM.SET_STATE, state),
   streamUpdateSettings: (
     patch: import('@shared/contracts/stream').StreamSettingsPatch,
   ): Promise<import('@shared/contracts/stream').StreamOverview> =>
@@ -1137,11 +1151,56 @@ export const api = {
     ipcRenderer.invoke(IPC_CHANNELS.STREAM.PUSH_NOW),
   streamListCharacters: (): Promise<import('@shared/contracts/stream').StreamCharacterOption[]> =>
     ipcRenderer.invoke(IPC_CHANNELS.STREAM.LIST_CHARACTERS),
+  streamClearCapturedGear: (): Promise<import('@shared/contracts/stream').StreamOverview> =>
+    ipcRenderer.invoke(IPC_CHANNELS.STREAM.CLEAR_CAPTURED_GEAR),
+  streamSetCharacterKey: (key: string | null): Promise<import('@shared/contracts/stream').StreamOverview> =>
+    ipcRenderer.invoke(IPC_CHANNELS.STREAM.SET_CHARACTER_KEY, key),
   onStreamOverview: (cb: (overview: import('@shared/contracts/stream').StreamOverview) => void): (() => void) => {
     const handler = (_: Electron.IpcRendererEvent, overview: import('@shared/contracts/stream').StreamOverview): void =>
       cb(overview)
     ipcRenderer.on(IPC_CHANNELS.STREAM.OVERVIEW_EVENT, handler)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.STREAM.OVERVIEW_EVENT, handler)
+  },
+
+  // ── Scalpel Trade browser extension link ───────────────────────────────────
+  /** The price check behind "Open in Trade", for the extension to show on the trade site. */
+  tradeLinkHandoff: (h: import('@shared/trade-link/protocol').Handoff): void =>
+    ipcRenderer.send(IPC_CHANNELS.TRADE_LINK.HANDOFF, h),
+  liveHitsGetState: (): Promise<import('@shared/contracts/trade-link').LiveHitsState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIVE_HITS.GET_STATE),
+  onLiveHitsState: (cb: (state: import('@shared/contracts/trade-link').LiveHitsState) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, state: import('@shared/contracts/trade-link').LiveHitsState): void =>
+      cb(state)
+    ipcRenderer.on(IPC_CHANNELS.LIVE_HITS.STATE_EVENT, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.LIVE_HITS.STATE_EVENT, handler)
+  },
+  onLiveCards: (cb: (e: import('@shared/contracts/trade-link').LiveCardEvent) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, e: import('@shared/contracts/trade-link').LiveCardEvent): void =>
+      cb(e)
+    ipcRenderer.on(IPC_CHANNELS.LIVE_HITS.CARDS_EVENT, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.LIVE_HITS.CARDS_EVENT, handler)
+  },
+  /** Travel to Hideout or Whisper for this hit. Call it for the user's click only. */
+  liveHitAct: (key: string): Promise<TradeActionResult> => ipcRenderer.invoke(IPC_CHANNELS.LIVE_HITS.ACT, key),
+  /** Opens the hit's search in the browser. False when it couldn't. */
+  liveHitOpen: (key: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.LIVE_HITS.OPEN, key),
+  /** The user opened the list of hits. */
+  liveHitsMarkSeen: (): void => ipcRenderer.send(IPC_CHANNELS.LIVE_HITS.MARK_SEEN),
+  /** The live notification window listens for cards now: main sends what it held back. */
+  liveNotifyReady: (): void => ipcRenderer.send(IPC_CHANNELS.LIVE_NOTIFY.READY),
+  liveNotifySetVisible: (v: boolean): void => ipcRenderer.send(IPC_CHANNELS.LIVE_NOTIFY.SET_VISIBLE, v),
+  liveNotifySetContentHeight: (px: number): void => ipcRenderer.send(IPC_CHANNELS.LIVE_NOTIFY.SET_CONTENT_HEIGHT, px),
+  /** Gives the keyboard back to the game, if the live notification window has it. */
+  liveNotifyHandFocus: (): void => ipcRenderer.send(IPC_CHANNELS.LIVE_NOTIFY.HAND_FOCUS),
+  /** The user drags a card: the window follows the pointer until 'end'. */
+  liveNotifyDrag: (phase: 'start' | 'move' | 'end'): void => ipcRenderer.send(IPC_CHANNELS.LIVE_NOTIFY.DRAG, phase),
+  /** For when the live notification window missed the pointer leaving it. */
+  liveNotifyPointerInside: (): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.LIVE_NOTIFY.POINTER_INSIDE),
+  /** The game lost the focus, and the live notification window was hidden with it. */
+  onLiveNotifyGameLeft: (cb: () => void): (() => void) => {
+    const handler = (): void => cb()
+    ipcRenderer.on(IPC_CHANNELS.LIVE_NOTIFY.GAME_LEFT_EVENT, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.LIVE_NOTIFY.GAME_LEFT_EVENT, handler)
   },
 }
 

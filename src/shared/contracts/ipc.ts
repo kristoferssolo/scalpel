@@ -12,8 +12,6 @@ export const IPC_CHANNELS = {
     SET: 'set-setting',
     FINISH_ONBOARDING: 'finish-onboarding',
     SET_PROFILE_SETTING: 'set-profile-setting-for-game',
-    GET_PLATFORM: 'get-platform-settings',
-    SET_PLATFORM: 'set-platform-setting',
     SETTING_UPDATED_EVENT: 'setting-updated',
   },
 
@@ -62,6 +60,7 @@ export const IPC_CHANNELS = {
     QUICK_UPDATE: 'quick-update-filter',
     MERGE: 'merge-online-filter',
     ONLINE_FILTER_CHANGED_EVENT: 'online-filter-changed',
+    STATE_EVENT: 'online-sync-state',
   },
 
   PRICES: {
@@ -106,6 +105,8 @@ export const IPC_CHANNELS = {
     REMOTE_HAND_FOCUS: 'regex-remote:hand-focus',
     REMOTE_MOUNT_STATE: 'regex-remote:mount-state',
     REMOTE_MOUNT_CHANGED_EVENT: 'regex-remote:mount-changed',
+    REMOTE_CONTENT_HEIGHT: 'regex-remote:content-height',
+    REMOTE_RESET_POSITIONS: 'regex-remote:reset-positions',
   },
 
   OVERLAY: {
@@ -129,13 +130,16 @@ export const IPC_CHANNELS = {
     OPEN_SETTINGS_EVENT: 'open-settings',
     OPEN_VIEW_EVENT: 'open-view',
     OVERLAY_HIDE_EVENT: 'overlay-hide',
+    OVERLAY_HIDE_PROGRESS: 'overlay-hide-progress',
     OVERLAY_SHOW_EVENT: 'overlay-show',
+    /** main -> overlay: whether the user can see it. Unlike hide and show, an alt-tab changes it too. */
+    ON_SCREEN_EVENT: 'overlay-on-screen',
+    POINTER_LEFT_EVENT: 'overlay-pointer-left',
     GAME_BOUNDS_EVENT: 'game-bounds',
     OVERLAY_DETACH_EVENT: 'overlay-detach',
     OVERLAY_REATTACH_EVENT: 'overlay-reattach',
     PRICE_CHECK_EVENT: 'price-check',
     PRICE_CHECK_OPEN_EVENT: 'price-check-open',
-    FILTER_HOTKEY_OPEN_EVENT: 'filter-hotkey-open',
     ZONE_CHANGED_EVENT: 'zone-changed',
     POE_VERSION_EVENT: 'poe-version',
     LEAGUE_UPDATED_EVENT: 'league-updated',
@@ -323,11 +327,35 @@ export const IPC_CHANNELS = {
     DISABLE: 'stream:disable',
     DELETE_PROFILE: 'stream:delete-profile',
     PAIRING_CODE: 'stream:pairing-code',
-    SET_STATE: 'stream:set-state',
     UPDATE_SETTINGS: 'stream:update-settings',
     PUSH_NOW: 'stream:push-now',
     LIST_CHARACTERS: 'stream:list-characters',
+    CLEAR_CAPTURED_GEAR: 'stream:clear-captured-gear',
+    SET_CHARACTER_KEY: 'stream:set-character-key',
     OVERVIEW_EVENT: 'stream:overview',
+  },
+
+  TRADE_LINK: {
+    HANDOFF: 'trade-link:handoff',
+  },
+
+  LIVE_HITS: {
+    GET_STATE: 'live-hits:get-state',
+    STATE_EVENT: 'live-hits:state',
+    CARDS_EVENT: 'live-hits:cards',
+    ACT: 'live-hits:act',
+    OPEN: 'live-hits:open',
+    MARK_SEEN: 'live-hits:mark-seen',
+  },
+
+  LIVE_NOTIFY: {
+    READY: 'live-notify:ready',
+    SET_VISIBLE: 'live-notify:set-visible',
+    SET_CONTENT_HEIGHT: 'live-notify:set-content-height',
+    HAND_FOCUS: 'live-notify:hand-focus',
+    DRAG: 'live-notify:drag',
+    POINTER_INSIDE: 'live-notify:pointer-inside',
+    GAME_LEFT_EVENT: 'live-notify:game-left',
   },
 } as const
 

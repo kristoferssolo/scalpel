@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
 import { PoeVersionProvider } from '../../shared/poe-version-context'
 import { ExtraFeaturesPanel } from './ExtraFeaturesPanel'
+import { SCALPEL_TRADE_FIREFOX_URL, SCALPEL_TRADE_STORE_URL } from '@shared/endpoints'
 import type { RuntimeSettings } from '@shared/types'
 
 // window.api is read by the internal updateProfile helper.
@@ -11,6 +12,8 @@ beforeEach(() => {
     setProfileSettingForGame: vi.fn(async (_v: number, _k: string, _val: unknown) => baseSettings),
     suspendHotkeys: vi.fn(),
     resumeHotkeys: vi.fn(),
+    resetRegexRemotePositions: vi.fn(),
+    openExternal: vi.fn(),
   }
 })
 
@@ -24,7 +27,7 @@ const baseSettings = {
   activeProfile: { cheatSheets: { globalHotkey: '', categories: [] } },
 } as unknown as RuntimeSettings
 
-function renderPanel(overrides: Partial<Parameters<typeof ExtraFeaturesPanel>[0]> = {}) {
+function renderPanel(overrides: Partial<Parameters<typeof ExtraFeaturesPanel>[0]> = {}, version: 1 | 2 = 1) {
   const props = {
     settings: baseSettings,
     onSettingsChange: vi.fn(),
@@ -35,7 +38,7 @@ function renderPanel(overrides: Partial<Parameters<typeof ExtraFeaturesPanel>[0]
     ...overrides,
   }
   render(
-    <PoeVersionProvider version={1}>
+    <PoeVersionProvider version={version}>
       <ExtraFeaturesPanel {...props} />
     </PoeVersionProvider>,
   )
@@ -43,12 +46,37 @@ function renderPanel(overrides: Partial<Parameters<typeof ExtraFeaturesPanel>[0]
 }
 
 describe('ExtraFeaturesPanel', () => {
-  it('renders all four feature cards', () => {
+  it('renders the features in order, Plugins first', () => {
     renderPanel()
-    expect(screen.getByText('Cheat Sheets')).toBeInTheDocument()
-    expect(screen.getByText('Regex Remote')).toBeInTheDocument()
-    expect(screen.getByText('Whiteboard')).toBeInTheDocument()
-    expect(screen.getByText('Plugins')).toBeInTheDocument()
+    const titles = ['Plugins', 'Scalpel Trade', 'Scalpel Stream', 'Whiteboard', 'Cheat Sheets', 'Regex Remote']
+    const nodes = titles.map((title) => screen.getByText(title))
+    for (let i = 1; i < nodes.length; i++) {
+      expect(nodes[i - 1].compareDocumentPosition(nodes[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+  })
+
+  it('opens the Scalpel Trade store page', () => {
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: /chrome or edge/i }))
+    expect(window.api.openExternal).toHaveBeenCalledWith(SCALPEL_TRADE_STORE_URL)
+  })
+
+  it('opens the Scalpel Trade Firefox page', () => {
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: /firefox/i }))
+    expect(window.api.openExternal).toHaveBeenCalledWith(SCALPEL_TRADE_FIREFOX_URL)
+  })
+
+  it('deep-links to the stream settings tab on PoE2', () => {
+    const props = renderPanel({}, 2)
+    fireEvent.click(screen.getByRole('button', { name: /set up in settings/i }))
+    expect(props.onOpenSettingsTab).toHaveBeenCalledWith('stream')
+  })
+
+  it('has no stream settings link on PoE1, where that tab does not exist', () => {
+    renderPanel()
+    expect(screen.queryByRole('button', { name: /set up in settings/i })).toBeNull()
+    expect(screen.getByText(/switch to poe2/i)).toBeInTheDocument()
   })
 
   it('deep-links to the cheatsheets settings tab', () => {
@@ -61,6 +89,12 @@ describe('ExtraFeaturesPanel', () => {
     const props = renderPanel()
     fireEvent.click(screen.getByRole('button', { name: /browse & install in settings/i }))
     expect(props.onOpenSettingsTab).toHaveBeenCalledWith('plugins')
+  })
+
+  it('reset pad positions calls the API', () => {
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: /reset pad positions/i }))
+    expect(window.api.resetRegexRemotePositions).toHaveBeenCalledTimes(1)
   })
 
   it('hides the tab when "Hide this tab" is clicked', () => {

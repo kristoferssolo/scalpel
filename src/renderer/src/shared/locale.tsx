@@ -10,6 +10,8 @@ export const LOCALE_LABELS: Record<Locale, string> = {
   en: 'English',
   es: 'Español',
   de: 'Deutsch',
+  tr: 'Türkçe',
+  'pt-BR': 'Português (Brasil)',
 }
 
 export const SUPPORTED_LOCALES = locales as readonly Locale[]

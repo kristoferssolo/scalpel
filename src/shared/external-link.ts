@@ -2,7 +2,7 @@
  *  app macros. Used by both main (macro routing) and renderer (button onClick,
  *  preload IPC subscription). */
 import { hasGeneratedName, SKILL_GEM_CLASSES } from './poe-item'
-import type { PriceInfo } from './types'
+import type { AppLocale, PriceInfo } from './types'
 
 export type ExternalLinkTarget = 'wiki' | 'poedb'
 
@@ -48,9 +48,11 @@ export function externalLinkUrl(
   target: ExternalLinkTarget,
   item: { name: string; baseType: string; rarity: string },
   poeVersion: 1 | 2,
+  locale?: AppLocale,
 ): string {
   const cfg = TARGETS[target]
-  return `https://${cfg.hostByVersion[poeVersion]}${cfg.path}${cfg.slug(externalLookupName(item))}`
+  const path = target === 'poedb' && poeVersion === 2 && locale === 'tr' ? '/tr/' : cfg.path
+  return `https://${cfg.hostByVersion[poeVersion]}${path}${cfg.slug(externalLookupName(item))}`
 }
 
 // ─── poe.ninja deep-linking ──────────────────────────────────────────────────
@@ -129,7 +131,18 @@ export function ninjaUniqueDetailsUrl(
 }
 
 /** Item classes that map to "unique-armours" on poe.ninja. */
-const NINJA_ARMOUR_CLASSES = new Set(['Body Armours', 'Helmets', 'Gloves', 'Boots', 'Shields', 'Quivers'])
+const NINJA_ARMOUR_CLASSES = new Set([
+  'Body Armours',
+  'Helmets',
+  'Gloves',
+  'Boots',
+  'Shields',
+  // PoE2 1.0 split Shields into three classes
+  'Tower Shields',
+  'Crest Shields',
+  'Targes',
+  'Quivers',
+])
 /** Item classes that map to "unique-accessories". */
 const NINJA_ACCESSORY_CLASSES = new Set(['Belts', 'Amulets', 'Rings'])
 /** Item classes that map to "unique-weapons" (anything you swing or shoot). */
@@ -156,6 +169,7 @@ const NINJA_WEAPON_CLASSES = new Set([
   'Flails',
   'Foci',
   'Quarterstaves',
+  'Traps',
 ])
 /** Currency-like classes (everything that the clipboard buckets as "Stackable
  *  Currency" plus the Map Fragments / Delve socketables). Subcategorized

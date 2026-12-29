@@ -34,6 +34,7 @@ import { registerPluginCaptureHandlers } from '../handlers/plugin-capture'
 import { registerPluginCursorHandlers } from '../handlers/plugin-cursor'
 import { registerPluginMediaHandlers } from '../handlers/plugin-media'
 import { registerStreamHandlers } from '../handlers/stream'
+import { registerTradeLinkHandlers } from '../handlers/trade-link'
 
 export interface IpcRegistrationDeps {
   store: Store<AppSettings>
@@ -41,16 +42,15 @@ export interface IpcRegistrationDeps {
   getAppWindow: () => BrowserWindow | null
   showAppWindow: () => void
   hideOverlay: () => void
-  platformStartupValues: Readonly<Record<string, string>>
 }
 
 export function registerAllIpc(deps: IpcRegistrationDeps): void {
-  const { store, isElevated, getAppWindow, showAppWindow, hideOverlay, platformStartupValues } = deps
+  const { store, isElevated, getAppWindow, showAppWindow, hideOverlay } = deps
 
   // ── Domain handler modules ────────────────────────────────────────────────
 
   tradeHandlers.register(store)
-  settingsHandlers.register(store, platformStartupValues)
+  settingsHandlers.register(store)
   filesHandlers.register(store)
   editingHandlers.register(store)
   versionsHandlers.register(store)
@@ -72,6 +72,7 @@ export function registerAllIpc(deps: IpcRegistrationDeps): void {
   registerPluginCursorHandlers()
   registerPluginMediaHandlers()
   registerStreamHandlers(store)
+  registerTradeLinkHandlers(store)
   registerDiagnostics({ store, getAppWindow, showAppWindow })
 
   // ── Simple inline handlers ────────────────────────────────────────────────

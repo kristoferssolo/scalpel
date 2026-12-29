@@ -23,6 +23,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { syncMapRewards } = require('./build-map-rewards')
+const { syncWaystoneRewards } = require('./build-waystone-rewards')
 
 const ORIGIN = 'https://data.poe.re'
 const OUTPUT_DIR = path.join(__dirname, '..', 'src', 'shared', 'data', 'regex', 'vendor')
@@ -324,7 +325,20 @@ function parseAffixToken(token) {
   }
 }
 
-function affixTokenTarget({ dir, typeName, constName, from }) {
+/** Reworded mods keep the id of the previously committed text, so presets holding it survive. */
+const renamedKey = (pinned, renames) => (m) => {
+  const name = collapse(m.name)
+  return pinned.has(name) ? name : (renames[name] ?? name)
+}
+
+/** PoE2 1.0 fixed both of these rolls at 1 and upstream reissued the mods under new ids. */
+const TABLET_RENAMES = {
+  'Expeditions contain # Additional Boss encased in ice in Map':
+    'Expeditions contain # Additional Bosses encased in ice in Map',
+  'Map has # additional random Modifier': 'Map has # additional random Modifiers',
+}
+
+function affixTokenTarget({ dir, typeName, constName, from, renames = {} }) {
   const to = `${dir}/${typeName.replace('Regex', '')}.Gen.ts`
   return {
     game: 'poe2',
@@ -335,7 +349,7 @@ function affixTokenTarget({ dir, typeName, constName, from }) {
       const mods = pinIds(
         json.tokens.map(parseAffixToken).sort((a, b) => a.name.localeCompare(b.name)),
         pinned,
-        (m) => collapse(m.name),
+        renamedKey(pinned, renames),
         (m) => m.id,
       )
       return `${header}
@@ -381,7 +395,7 @@ const relicTarget = {
         }))
         .sort((a, b) => a.name.localeCompare(b.name)),
       pinned,
-      (m) => (pinned.has(collapse(m.name)) ? collapse(m.name) : (RELIC_RENAMES[m.name] ?? collapse(m.name))),
+      renamedKey(pinned, RELIC_RENAMES),
       (m) => hashId(`${m.name}|${m.affix}`),
     )
     return `${header}
@@ -401,6 +415,7 @@ export const relicRegex: RelicRegex[] = ${JSON.stringify(mods, null, 2)}
   },
 }
 
+const WAYSTONE_SOURCE = 'waystone/Generated.Waystone.ENGLISH.min.json'
 const TARGETS = [
   ...LANGUAGES.map(mapModsTarget),
   gemsTarget,
@@ -411,13 +426,14 @@ const TARGETS = [
     dir: 'waystones',
     typeName: 'WaystoneRegex',
     constName: 'waystoneRegex',
-    from: 'waystone/Generated.Waystone.ENGLISH.min.json',
+    from: WAYSTONE_SOURCE,
   }),
   affixTokenTarget({
     dir: 'tablets',
     typeName: 'TabletRegex',
     constName: 'tabletRegex',
     from: 'tablet/Generated.Tablet.ENGLISH.min.json',
+    renames: TABLET_RENAMES,
   }),
   relicTarget,
 ]
@@ -500,6 +516,18 @@ async function sync() {
       sha256: english.sha256,
       force: FORCE,
       userAgent: USER_AGENT,
+      get,
+    })
+  }
+  const waystones = files[`poe2/${WAYSTONE_SOURCE}`]
+  if (waystones) {
+    const pinned = existingIds('waystones/Waystone.Gen.ts')
+    await syncWaystoneRewards({
+      patch: waystones.patch,
+      tokenUrl: `${ORIGIN}/generated/poe2/${waystones.patch}/${WAYSTONE_SOURCE}`,
+      sha256: waystones.sha256,
+      pinnedId: (token) => pinned.get(collapse(parseAffixToken(token).name)),
+      force: FORCE,
       get,
     })
   }

@@ -8,8 +8,7 @@
       "@shared/*": ["src/shared/*"],
       "@main/*": ["src/main/*"],
       "@renderer/*": ["src/renderer/src/*"],
-      "@platform/*": ["packages/platform/src/*"],
-      "@scalpel/platform/settings": ["packages/platform/src/common/platform-settings.ts"]
+      "@platform/*": ["packages/platform/src/*"]
     },
     "jsx": "react-jsx",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
@@ -20,5 +19,5 @@
     "noEmit": true,
     "types": ["vite/client", "@testing-library/jest-dom"]
   },
-  "include": ["src/renderer/src/**/*", "src/shared/**/*", "packages/stream-viewer/src/**/*"]
+  "include": ["src/renderer/src/**/*", "src/shared/**/*", "packages/stream-viewer/src/**/*", "packages/trade-extension/src/**/*", "packages/trade-extension/wxt.config.ts"]
 }

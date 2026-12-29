@@ -71,8 +71,10 @@ function collectScalpelWindows(): BrowserWindow[] {
  *  must not treat a file picker as an injection target. */
 export function isAnyScalpelBrowserWindowFocused(): boolean {
   if (!platform().windowTracker.inputAllowed()) return false
+  if (platform().windowTracker.overlayActive?.()) return true
   const focused = BrowserWindow.getFocusedWindow()
-  if (!focused || focused.isDestroyed()) return false
+  // Electron also names a window whose DevTools had the focus last, even while another app is in front.
+  if (!focused || focused.isDestroyed() || !focused.isFocused()) return false
   if (focused === getMainOverlay()) return true
   return isSecondaryOverlayWindow(focused)
 }
@@ -99,7 +101,7 @@ export function isInsideAnySecondaryOverlay(physX: number, physY: number): boole
   for (const state of overlays.values()) {
     if (!state.win || state.win.isDestroyed() || !state.win.isVisible()) continue
     const b = state.win.getBounds()
-    const sf = screen.getDisplayNearestPoint({ x: b.x, y: b.y }).scaleFactor
+    const sf = platform().traits.dipCoordinates ? 1 : screen.getDisplayNearestPoint({ x: b.x, y: b.y }).scaleFactor
     const left = b.x * sf
     const top = b.y * sf
     const right = left + b.width * sf
@@ -165,18 +167,32 @@ export function hideFocusedOrAnyVisibleSecondaryOverlay(): boolean {
   for (const state of overlays.values()) {
     if (state.persistOverOthers || state.userPinned) continue
     if (state.win && state.win === focused && state.win.isVisible()) {
-      hideOverlayState(state)
+      hideWithEscGroup(state)
       return true
     }
   }
   for (const state of overlays.values()) {
     if (state.persistOverOthers || state.userPinned) continue
     if (state.win && !state.win.isDestroyed() && state.win.isVisible()) {
-      hideOverlayState(state)
+      hideWithEscGroup(state)
       return true
     }
   }
   return false
+}
+
+/** Hide `chosen`, plus every other visible, unpinned, non-persistent overlay
+ *  sharing its `escGroup`, so one Esc dismisses the whole group. */
+function hideWithEscGroup(chosen: import('./state').OverlayState): void {
+  hideOverlayState(chosen)
+  const group = chosen.spec.escGroup
+  if (!group) return
+  for (const state of overlays.values()) {
+    if (state === chosen || state.spec.escGroup !== group) continue
+    if (state.persistOverOthers || state.userPinned) continue
+    if (!state.win || state.win.isDestroyed() || !state.win.isVisible()) continue
+    hideOverlayState(state)
+  }
 }
 
 function hideOverlayState(state: import('./state').OverlayState): void {

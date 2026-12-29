@@ -6,6 +6,7 @@ import type { AppSettings, FilterFile } from '@shared/types'
 import { planBatchMove } from '@shared/filter-move'
 import { checkRemovable } from '@shared/filter-removal'
 import { record } from '../filter/intent-recorder'
+import { syncLockError } from '../filter/sync-lock'
 import { applyBaseTypeMoves } from '../filter/writer'
 import { getCurrentFilter, loadFilter, onFilterLoaded } from '../filter-state'
 import { captureSnapshot } from '../history'
@@ -204,6 +205,8 @@ export function registerPluginFilterHandlers(
     async (evt: IpcMainInvokeEvent, pluginId: unknown, req: unknown): Promise<PluginFilterMoveResult> => {
       const filter = getCurrentFilter()
       if (!filter) return { ok: false, error: 'No filter loaded' }
+      const locked = syncLockError()
+      if (locked) return { ok: false, error: locked }
       const r = req as { revision?: unknown; moves?: unknown } | null
       if (!r || typeof r.revision !== 'string' || !Array.isArray(r.moves) || !r.moves.every(isMove)) {
         return {
@@ -242,6 +245,9 @@ export function registerPluginFilterHandlers(
         return { ok: false, error: 'The filter changed while the confirmation was open. Read it again and re-plan.' }
       }
 
+      const lockedMeanwhile = syncLockError()
+      if (lockedMeanwhile) return { ok: false, error: lockedMeanwhile }
+
       // Reload the file this write targeted, not the profile setting: the two
       // agree in the app, and the loaded path is the one the revision covers.
       const path = current.path
@@ -276,7 +282,12 @@ export function registerPluginFilterHandlers(
             record({
               type: 'move-basetype',
               target: { typePath: toBlock.tierTag.typePath, tier: toBlock.tierTag.tier },
-              payload: { value: m.name, fromTier: fromBlock.tierTag.tier },
+              payload: {
+                value: m.name,
+                fromTier: fromBlock.tierTag.tier,
+                fromTypePath: fromBlock.tierTag.typePath,
+                ...(!res.added && { alreadyNamed: true as const }),
+              },
               timestamp: now + i,
             })
           }

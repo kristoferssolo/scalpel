@@ -1,6 +1,11 @@
+// Select and lock the profile before importing modules that read it at load time.
+import { IS_E2E } from './app/instance'
 import { app, crashReporter, ipcMain, screen, shell } from 'electron'
 import { externalLinkUrl } from '@shared/external-link'
+import { regexRemotePadId } from '@shared/regex-remote-generators'
+import { LIVE_VOLUME_DEFAULT } from '@shared/trade-link/live-volume'
 import { installEarlyDiagnostics, recordMainBreadcrumb, recordMainDiagnostic } from './diagnostics'
+import { installProcessHealthLogging } from './process-health'
 
 // Prevent unhandled JS exceptions from crashing the native overlay thread
 // electron-overlay-window's tsfn_to_js_proxy calls napi_fatal_error if napi_call_function
@@ -8,26 +13,8 @@ import { installEarlyDiagnostics, recordMainBreadcrumb, recordMainDiagnostic } f
 // Note: this only covers exceptions Node routes to uncaughtException. A throw
 // inside a uiohook/overlay-window event listener is dispatched from native code
 // and does NOT reach here -- those listeners are wrapped with guardNativeListener.
-// The e2e harness boots a gutted app (no overlay, hotkeys, tray, or network).
-// Gate on !app.isPackaged so a shipped release ignores SCALPEL_E2E entirely and
-// only the unpacked dev/CI binary the harness launches honors it.
-const IS_E2E = process.env.SCALPEL_E2E === '1' && !app.isPackaged
-if (IS_E2E && process.env.SCALPEL_E2E_USER_DATA) {
-  app.setPath('userData', process.env.SCALPEL_E2E_USER_DATA)
-}
-
-// Dev/QA: run against a throwaway userData dir so first-run onboarding can be
-// exercised without touching the real install. Honored only in unpacked builds,
-// and never when the E2E harness already redirected userData above.
-if (!IS_E2E && !app.isPackaged && process.env.SCALPEL_USER_DATA_DIR) {
-  app.setPath('userData', process.env.SCALPEL_USER_DATA_DIR)
-}
-
 installEarlyDiagnostics()
-
-// Platform mechanisms report recoverable failures without importing app code.
-setDiagnosticReporter(recordMainDiagnostic)
-setBreadcrumbReporter(recordMainBreadcrumb)
+installProcessHealthLogging(app, recordMainBreadcrumb)
 
 // Capture native aborts (the tsfn proxy calling napi_fatal_error, etc.) as local
 // minidumps under userData/Crashpad. A C-level abort never reaches the JS
@@ -35,29 +22,8 @@ setBreadcrumbReporter(recordMainBreadcrumb)
 crashReporter.start({ uploadToServer: false })
 
 import Store from 'electron-store'
-import {
-  applyPlatformDefaults,
-  capturePlatformStartupValues,
-  currentEnv,
-  getLinuxDesktop,
-  getLinuxGameDisplayModeStatus,
-  platform,
-  resolveLinuxEffectiveBackendsSnapshot,
-  setGameTitleOverrides,
-  preparePlatformLaunch,
-  startPlatform,
-  restartPlatformArgs,
-  setBreadcrumbReporter,
-  setDiagnosticReporter,
-} from '@scalpel/platform'
-import {
-  hideOverlay,
-  showOverlay,
-  getOverlayWindow,
-  installOverlayInputListeners,
-  setCloseOnClickOutside,
-  setWindowInputFocused,
-} from './overlay'
+import { currentEnv, platform, relaunchArgs } from '@scalpel/platform'
+import { hideOverlay, showOverlay, getOverlayWindow, setCloseOnClickOutside, setWindowInputFocused } from './overlay'
 import { createAppWindow, showAppWindow, getAppWindow } from './app-window'
 import {
   startHotkeyListener,
@@ -72,6 +38,7 @@ import {
   suspendHotkeys,
   resumeHotkeys,
   suspendHotkeysForFocusAway,
+  setOverlayZoomEnabled,
   setStashScrollEnabled,
   setStashScrollModifier,
   setWheelClickEnabled,
@@ -95,8 +62,10 @@ import {
   setEvaluationStore,
 } from './evaluation'
 import { getStreamRuntime } from './handlers/stream'
+import { stopTradeLink } from './handlers/trade-link'
 import { initLearning } from './learning'
 import { initMainLocale } from './locale'
+import { getLocale } from '@shared/paraglide/runtime.js'
 import { flushAll as flushPluginStorage } from './plugins/storage'
 import { registerCheatSheetProtocol } from './cheat-sheet-protocol'
 import { registerScalpelInternalProtocol, registerScalpelInternalSchemePrivileges } from './plugins/protocol'
@@ -113,22 +82,25 @@ import {
 import { registerWhiteboardOverlay, toggleWhiteboard } from './whiteboard'
 import { togglePluginOverlay } from './plugin-overlay'
 import { registerPinnedZoneOverlay, applyPinnedZoneEnabled } from './pinned-zone'
-import {
-  getOverlayAnchor,
-  installWindowingInputListeners,
-  setMainOverlayGetter,
-  setOnLeaveScalpel,
-  subscribeToPoeMoves,
-} from './windowing'
+import { registerLiveNotifyOverlay } from './live-notify'
+import { getOverlayAnchor, setMainOverlayGetter, setOnLeaveScalpel, subscribeToPoeMoves } from './windowing'
 import { initAppMacrosRefresh, withPluginHotkeys } from './app-macros'
 import { runRadialPluginIconMigration, runRadialScaleMigration } from './radial-scale-migration'
 import { runRegexMacroMigration } from './regex-macro-migration'
 import {
   applyRegexPreset,
-  getRegexRemoteOverlay,
+  anchorStoreKey,
+  getRegexRemotePad,
   leftDockFracX,
-  registerRegexRemoteOverlay,
-  toggleRegexRemote,
+  padKeyForWebContents,
+  padsToShow,
+  planPadSync,
+  registerRegexRemotePads,
+  setPadContentHeight,
+  setPadSlots,
+  setRegexPresetsListener,
+  toggleAction,
+  visiblePadKeys,
 } from './regex-remote'
 import { detectPanelStateOnce, getCurrentPanelState } from './panel-detection'
 import {
@@ -142,7 +114,12 @@ import { captureRadialBackdrop } from './radial-backdrop'
 import { warpCursorTo } from './cursor-warp'
 import { getGameCursorPosition } from './screen-capture/cursor'
 import { desktop } from './desktop'
-import { pluginSliceIcon, RADIAL_MACRO_ACTION, type RadialMenuSettings } from '@shared/contracts/radial'
+import {
+  pluginSliceIcon,
+  RADIAL_MACRO_ACTION,
+  REGEX_RADIAL_MACRO_ACTION,
+  type RadialMenuSettings,
+} from '@shared/contracts/radial'
 import { IPC_CHANNELS } from '@shared/contracts/ipc'
 import type { AppSettings, CheatSheetsSettings, GameVariant, LegacyAppSettings, RegexPreset } from '@shared/types'
 import { initProfileStore } from './profiles/store'
@@ -160,7 +137,19 @@ import { createTray, refreshTrayMenu } from './app/tray'
 import { startLiveServices } from './app/lifecycle'
 import { getOverlayAttachStrategy } from './experimental'
 import { relaunchApp } from './relaunch'
-import { readPlatformPreferences, readPlatformSettingsView } from './platform-settings'
+import { applyGpuWorkaround } from './gpu-workaround'
+
+// ---- Linux display-server setup --------------------------------------------
+
+const displayServerArgs = relaunchArgs(currentEnv())
+if (displayServerArgs) {
+  relaunchApp(displayServerArgs)
+  app.exit(0)
+}
+
+if (process.platform === 'linux') {
+  app.disableHardwareAcceleration()
+}
 
 // ---- Elevation detection ---------------------------------------------------
 
@@ -174,6 +163,7 @@ const store = new Store<AppSettings>({
     priceCheckHotkey: 'CommandOrControl+A',
     overlayOpacity: 0.95,
     overlayScale: 1,
+    overlayResizable: false,
     openSide: 'both',
     closeOnClickOutside: false,
     currencyLabelsAsText: false,
@@ -187,27 +177,25 @@ const store = new Store<AppSettings>({
     adaptiveDefaultsMode: 'eager',
     tradeAffixesPrechecked: 'default',
     tradePoe2CraftingReadyDefault: true,
+    tradeShowSearchLabels: true,
+    tradeSearchOnHover: true,
     chatCommands: [],
     appMacros: [],
     stashScrollEnabled: false,
     stashScrollModifier: 'Ctrl',
     wheelClickEnabled: false,
     wheelClickToggleKey: 'CapsLock',
+    tradeLinkEnabled: true,
+    tradeLinkFirefoxOrigins: [],
+    liveNotifyEnabled: true,
+    liveNotifySound: true,
+    liveNotifyVolume: LIVE_VOLUME_DEFAULT,
     poeVersion: 1,
     regexPresetsPoe1: [],
     regexPresetsPoe2: [],
     leaguesPoe1: [],
     leaguesPoe2: [],
     developerMode: false,
-    platformDisplayMode: 'x11',
-    platformGameDisplayMode: 'auto',
-    platformDesktopEnvironment: 'auto',
-    platformWindowingMode: 'auto',
-    platformInputBackend: 'auto',
-    platformClipboardBackend: 'auto',
-    platformShortcutBackend: 'auto',
-    gameTitlePoe1: '',
-    gameTitlePoe2: '',
     themeId: 'default',
     customThemePalette: null,
     locale: 'en',
@@ -223,6 +211,9 @@ const store = new Store<AppSettings>({
   },
 })
 
+// Chromium only reads its switches before `ready`, so this can't move later.
+applyGpuWorkaround(store.get('disableGpuRasterization'))
+
 // Backfill defaults for keys added after initial release
 if (store.get('reloadOnSave') === undefined) store.set('reloadOnSave', true)
 if (store.get('useCurrentZoneAreaLevel') === undefined) store.set('useCurrentZoneAreaLevel', false)
@@ -230,6 +221,10 @@ if (store.get('stashScrollEnabled') === undefined) store.set('stashScrollEnabled
 if (store.get('stashScrollModifier') === undefined) store.set('stashScrollModifier', 'Ctrl')
 if (store.get('wheelClickEnabled') === undefined) store.set('wheelClickEnabled', false)
 if (store.get('wheelClickToggleKey') === undefined) store.set('wheelClickToggleKey', 'CapsLock')
+if (store.get('tradeLinkEnabled') === undefined) store.set('tradeLinkEnabled', true)
+if (store.get('liveNotifyEnabled') === undefined) store.set('liveNotifyEnabled', true)
+if (store.get('liveNotifySound') === undefined) store.set('liveNotifySound', true)
+if (store.get('liveNotifyVolume') === undefined) store.set('liveNotifyVolume', LIVE_VOLUME_DEFAULT)
 if (store.get('openSide') === undefined) store.set('openSide', 'both')
 // Before April 2026 the "Both" option was stored as 'any'. 'any' is now its own
 // option (#691: include offline sellers), so map the legacy value once, behind a
@@ -253,15 +248,6 @@ if (store.get('startInTray') === undefined) store.set('startInTray', true)
 if (store.get('pluginAutoUpdate') === undefined) store.set('pluginAutoUpdate', false)
 if (store.get('locale') === undefined) store.set('locale', 'en')
 if (store.get('radialMenu') === undefined) store.set('radialMenu', { slices: [] })
-if (store.get('platformDisplayMode') === undefined) store.set('platformDisplayMode', 'x11')
-if (store.get('platformGameDisplayMode') === undefined) store.set('platformGameDisplayMode', 'auto')
-if (store.get('platformDesktopEnvironment') === undefined) store.set('platformDesktopEnvironment', 'auto')
-if (store.get('platformWindowingMode') === undefined) store.set('platformWindowingMode', 'auto')
-if (store.get('platformInputBackend') === undefined) store.set('platformInputBackend', 'auto')
-if (store.get('platformClipboardBackend') === undefined) store.set('platformClipboardBackend', 'auto')
-if (store.get('platformShortcutBackend') === undefined) store.set('platformShortcutBackend', 'auto')
-if (store.get('gameTitlePoe1') === undefined) store.set('gameTitlePoe1', '')
-if (store.get('gameTitlePoe2') === undefined) store.set('gameTitlePoe2', '')
 
 // tradeDefaultToBase (boolean) became tradeAffixesPrechecked (three-way). Gate on the OLD
 // key's presence, not on the new one being undefined: the new key is in `defaults`, so
@@ -275,51 +261,6 @@ if (store.get('gameTitlePoe2') === undefined) store.set('gameTitlePoe2', '')
     if (legacyBase === true) store.set('tradeAffixesPrechecked', 'base')
     legacyStore.delete('tradeDefaultToBase')
   }
-}
-
-// A saved platform display mode is applied before any window exists. Platform
-// code marks its own relaunch so the injected flag does not lock the selector.
-const displayServerArgs = preparePlatformLaunch(currentEnv(), store.get('platformDisplayMode'))
-if (displayServerArgs) {
-  relaunchApp(displayServerArgs)
-  app.exit(0)
-}
-
-applyPlatformDefaults()
-setGameTitleOverrides({ poe1: store.get('gameTitlePoe1'), poe2: store.get('gameTitlePoe2') })
-// Before hotkeys or the first overlay window: backends are fixed for the process.
-startPlatform(currentEnv(), readPlatformPreferences(store))
-// Input listeners resolve the platform backend on first use, so they must be
-// installed only after native Wayland support has registered its backend.
-installWindowingInputListeners()
-installOverlayInputListeners()
-
-// Capture the values that were actually applied at boot before the renderer can
-// change them, so a restart prompt can disappear when a choice is reverted. Do
-// this after native support has probed the compositor and registered its
-// backend: capturing earlier stores Auto's pre-probe fallback (`window`) and
-// then every settings refresh shows a permanent restart banner once layer-shell
-// becomes available.
-const platformStartupValues = capturePlatformStartupValues(readPlatformSettingsView(store))
-
-// One info line showing the chosen values, the matrix's resolved backends and
-// the runtime state they were seeded with. Noisy per-event resolution traces
-// stay behind SCALPEL_DEBUG_LOG.
-const effectiveBackends = resolveLinuxEffectiveBackendsSnapshot({
-  displayMode: store.get('platformDisplayMode'),
-  desktopEnvironment: store.get('platformDesktopEnvironment'),
-  windowingMode: store.get('platformWindowingMode'),
-  shortcutBackend: store.get('platformShortcutBackend'),
-  clipboardBackend: store.get('platformClipboardBackend'),
-  inputBackend: store.get('platformInputBackend'),
-})
-if (effectiveBackends) {
-  const gameMode = getLinuxGameDisplayModeStatus()
-  recordMainBreadcrumb(
-    `platform backends effective=${JSON.stringify(effectiveBackends)} ` +
-      `desktopRuntime=${getLinuxDesktop()} gameMode=${gameMode.mode ?? '-'} ` +
-      `gameModeSource=${gameMode.source ?? '-'} gameModeOverride=${gameMode.override}`,
-  )
 }
 
 initMainLocale(store, () => refreshTrayMenu())
@@ -399,7 +340,7 @@ initAppMacrosRefresh(() => store.get('appMacros') ?? [])
 
 // ---- Register IPC handlers -------------------------------------------------
 
-registerAllIpc({ store, isElevated, getAppWindow, showAppWindow, hideOverlay, platformStartupValues })
+registerAllIpc({ store, isElevated, getAppWindow, showAppWindow, hideOverlay })
 
 // ---- Protocol scheme privileges (must run before app ready) ----------------
 
@@ -408,12 +349,7 @@ registerScalpelPluginSchemePrivileges()
 
 // ---- App lifecycle ---------------------------------------------------------
 
-const gotLock = IS_E2E || app.requestSingleInstanceLock()
-if (!gotLock) {
-  app.quit()
-} else {
-  app.on('second-instance', () => showAppWindow())
-}
+app.on('second-instance', showAppWindow)
 
 const installDir = IS_E2E ? process.cwd() : applyPendingUpdate()
 
@@ -421,7 +357,6 @@ app.whenReady().then(() => {
   recordMainBreadcrumb('session-start')
   if (!IS_E2E)
     getOverlayAttachStrategy(store).createInitialOverlay((store.get(PROFILE_VERSION_KEY) as GameVariant) ?? 1)
-  recordMainBreadcrumb(`overlay initial platform=${platform().id}`, 'debug')
   setMainOverlayGetter(getOverlayWindow)
   if (!IS_E2E) setOnLeaveScalpel(() => suspendHotkeysForFocusAway())
   createAppWindow(store)
@@ -459,6 +394,7 @@ app.whenReady().then(() => {
     openDust: 'dust',
     openDivCards: 'divcards',
     openRegex: 'regex',
+    openLiveHits: 'livehits',
   }
 
   // Beasts presets re-derive against cached poe.ninja prices so a hotkey bound
@@ -475,6 +411,11 @@ app.whenReady().then(() => {
     resolvePresetRegex(preset, getProfileBackedSetting(store, 'league'), beastPresetDeps)
 
   const REGEX_REMOTE_FLUSH_EPS = 0.01
+  /** Active game version and presets shared by the remote, radial and direct bindings. */
+  const activeRegexRemote = (): { version: 1 | 2; presets: RegexPreset[] } => {
+    const version = store.get(PROFILE_VERSION_KEY) === 2 ? 2 : 1
+    return { version, presets: store.get(version === 2 ? 'regexPresetsPoe2' : 'regexPresetsPoe1') ?? [] }
+  }
   function regexRemoteFlushLeft(anchor: { fracX: number } | null): boolean {
     if (!anchor || !getCurrentPanelState().leftPanelOpen) return false
     return Math.abs(anchor.fracX - leftDockFracX(platform().windowTracker.targetBounds)) < REGEX_REMOTE_FLUSH_EPS
@@ -483,14 +424,14 @@ app.whenReady().then(() => {
   // Held-key repeat would otherwise open one browser tab per repeat.
   let externalLinkBusy = false
 
-  ipcMain.handle('regex-remote:mount-state', () => regexRemoteFlushLeft(getOverlayAnchor('regex-remote')))
+  const padFlushLeft = (key: string | null): boolean =>
+    key ? regexRemoteFlushLeft(getOverlayAnchor(regexRemotePadId(key))) : false
+
+  ipcMain.handle('regex-remote:mount-state', (event) => padFlushLeft(padKeyForWebContents(event.sender)))
 
   ipcMain.on('regex-remote:apply', (_event, presetId: string) => {
     applyRegexPreset(presetId, {
-      getPresets: () => {
-        const key = store.get(PROFILE_VERSION_KEY) === 2 ? 'regexPresetsPoe2' : 'regexPresetsPoe1'
-        return store.get(key) ?? []
-      },
+      getPresets: () => activeRegexRemote().presets,
       focusGame: () => {
         try {
           platform().windowTracker.focusTarget()
@@ -503,7 +444,43 @@ app.whenReady().then(() => {
       resolveRegex: presetRegex,
     })
   })
-  ipcMain.on('regex-remote:close', () => getRegexRemoteOverlay()?.hide())
+  ipcMain.on('regex-remote:close', (event) => {
+    const key = padKeyForWebContents(event.sender)
+    if (key) getRegexRemotePad(key)?.hide()
+  })
+  ipcMain.on('regex-remote:content-height', (event, px: number) => {
+    const key = padKeyForWebContents(event.sender)
+    if (key && Number.isFinite(px) && px > 0) setPadContentHeight(key, px)
+  })
+  /** Re-place a visible pad programmatically (no onAnchorChanged), then refresh
+   *  its renderer's flush-left state. */
+  const reflowPad = (key: string): void => {
+    const pad = getRegexRemotePad(key)
+    pad?.reapplyAnchor()
+    pad?.send('regex-remote:mount-changed', padFlushLeft(key))
+  }
+  /** Make the visible pads match `wanted`: hide dropped ones, reflow kept ones
+   *  to their new slots, show missing ones. */
+  const syncRegexRemotePads = (wanted: string[]): void => {
+    const visible = visiblePadKeys()
+    setPadSlots(wanted)
+    for (const key of visible) {
+      if (wanted.includes(key)) reflowPad(key)
+      else getRegexRemotePad(key)?.hide()
+    }
+    for (const key of wanted) {
+      if (visible.includes(key)) continue
+      getRegexRemotePad(key)?.show()
+      getRegexRemotePad(key)?.send('regex-remote:mount-changed', padFlushLeft(key))
+    }
+  }
+  /** The wanted list as of the last toggle / presets-listener run; the listener
+   *  diffs against it so it only shows/hides categories whose membership changed. */
+  let regexRemotePrevWanted: string[] = []
+  ipcMain.on('regex-remote:reset-positions', () => {
+    store.set('regexRemoteAnchors', {})
+    for (const key of visiblePadKeys()) reflowPad(key)
+  })
   ipcMain.on('regex-remote:hand-focus', () => {
     try {
       platform().windowTracker.focusTarget()
@@ -513,6 +490,13 @@ app.whenReady().then(() => {
   const dispatchAppMacro = (action: string, tag?: string, presetId?: string): void => {
     if (action === RADIAL_MACRO_ACTION) {
       toggleRadialMenu()
+      return
+    }
+    if (action === REGEX_RADIAL_MACRO_ACTION) {
+      toggleRadialMenu({
+        presets: activeRegexRemote().presets,
+        mode: store.get('radialMenu')?.regexMode ?? 'all',
+      })
       return
     }
     if (action === 'streamUpdateSlot') {
@@ -528,8 +512,7 @@ app.whenReady().then(() => {
     }
     if (action === 'useSavedRegex') {
       if (!tag && !presetId) return
-      const key = store.get(PROFILE_VERSION_KEY) === 2 ? 'regexPresetsPoe2' : 'regexPresetsPoe1'
-      const presets = store.get(key) ?? []
+      const { presets } = activeRegexRemote()
       const preset = presetId
         ? presets.find((p) => p.id === presetId)
         : presets.find((p) => p.tags?.some((t) => t.text === tag && (!t.source || t.source === 'custom')))
@@ -549,8 +532,10 @@ app.whenReady().then(() => {
       return
     }
     if (action === 'toggleRegexRemote') {
-      if (getRegexRemoteOverlay()?.isVisible()) {
-        toggleRegexRemote()
+      const { version, presets } = activeRegexRemote()
+      const wanted = padsToShow(presets, version)
+      if (toggleAction(visiblePadKeys(), wanted) === 'hide-all') {
+        for (const key of visiblePadKeys()) getRegexRemotePad(key)?.hide()
         return
       }
       if (regexRemoteToggleBusy) return
@@ -560,11 +545,8 @@ app.whenReady().then(() => {
       getCheatSheetsOverlay()?.hide()
       void detectPanelStateOnce().finally(() => {
         regexRemoteToggleBusy = false
-        toggleRegexRemote()
-        getRegexRemoteOverlay()?.send(
-          'regex-remote:mount-changed',
-          regexRemoteFlushLeft(getOverlayAnchor('regex-remote')),
-        )
+        regexRemotePrevWanted = wanted
+        syncRegexRemotePads(wanted)
       })
       return
     }
@@ -588,7 +570,7 @@ app.whenReady().then(() => {
         .then((item) => {
           if (!item?.name) return
           const version = store.get(PROFILE_VERSION_KEY) === 2 ? 2 : 1
-          return shell.openExternal(externalLinkUrl(target, item, version))
+          return shell.openExternal(externalLinkUrl(target, item, version, getLocale()))
         })
         .catch((e) => recordMainDiagnostic('open-external-link', e))
         .finally(() => {
@@ -599,8 +581,7 @@ app.whenReady().then(() => {
     const overlayWin = getOverlayWindow()
     if (!overlayWin || overlayWin.isDestroyed()) return
     if (action === 'openAudit') {
-      onHotkeyFired()
-      overlayWin.webContents.send('open-view', 'audit')
+      void onHotkeyFired('audit')
     } else {
       const view = APP_MACRO_VIEWS[action] ?? 'setup'
       overlayWin.webContents.send('open-view', view)
@@ -622,15 +603,41 @@ app.whenReady().then(() => {
   setCheatSheetsBeforeShow(() => hideOverlay())
   applyCheatSheetHotkeys(getProfileBackedSetting(store, 'cheatSheets'))
   registerWhiteboardOverlay()
-  registerRegexRemoteOverlay({
-    onAnchorChanged: (anchor) => {
-      getRegexRemoteOverlay()?.send('regex-remote:mount-changed', regexRemoteFlushLeft(anchor))
+  registerRegexRemotePads({
+    getVersion: () => activeRegexRemote().version,
+    getStoredAnchor: (storeKey) => store.get('regexRemoteAnchors')?.[storeKey],
+    onAnchorChanged: (key, anchor, atDefault) => {
+      // Snapped back onto its slot: drop the stored anchor so the pad keeps
+      // following slot changes and the stash/vendor dock instead of pinning.
+      const storeKey = anchorStoreKey(activeRegexRemote().version, key)
+      const anchors = { ...store.get('regexRemoteAnchors') }
+      if (atDefault) delete anchors[storeKey]
+      else anchors[storeKey] = anchor
+      store.set('regexRemoteAnchors', anchors)
+      getRegexRemotePad(key)?.send('regex-remote:mount-changed', regexRemoteFlushLeft(anchor))
       try {
         platform().windowTracker.focusTarget()
       } catch {}
     },
+    onRepositioned: (key) => getRegexRemotePad(key)?.send('regex-remote:mount-changed', padFlushLeft(key)),
     getTargetBounds: () => platform().windowTracker.targetBounds,
     getPanelState: () => getCurrentPanelState(),
+  })
+  setRegexPresetsListener(() => {
+    const { version, presets } = activeRegexRemote()
+    const wanted = padsToShow(presets, version)
+    const prev = regexRemotePrevWanted
+    regexRemotePrevWanted = wanted
+    setPadSlots(wanted)
+    const visible = visiblePadKeys()
+    if (visible.length === 0) return
+    const plan = planPadSync(prev, wanted, visible)
+    for (const key of plan.hide) getRegexRemotePad(key)?.hide()
+    for (const key of plan.reflow) reflowPad(key)
+    for (const key of plan.show) {
+      getRegexRemotePad(key)?.show()
+      getRegexRemotePad(key)?.send('regex-remote:mount-changed', padFlushLeft(key))
+    }
   })
   registerRadialMenuOverlay({
     getSlices: () => (store.get('radialMenu') as RadialMenuSettings | undefined)?.slices ?? [],
@@ -670,8 +677,13 @@ app.whenReady().then(() => {
     onAnchorChanged: (anchor) => patchCheatSheets({ pinnedAnchor: anchor }),
   })
   applyPinnedZoneEnabled(getProfileBackedSetting(store, 'cheatSheets')?.pinned === true)
+  registerLiveNotifyOverlay({
+    storedAnchor: () => store.get('liveNotifyAnchor'),
+    onAnchorChanged: (anchor) => (anchor ? store.set('liveNotifyAnchor', anchor) : store.delete('liveNotifyAnchor')),
+  })
   subscribeToPoeMoves()
   setStashScrollEnabled(store.get('stashScrollEnabled') ?? false)
+  setOverlayZoomEnabled(store.get('overlayResizable') ?? false)
   setStashScrollModifier(store.get('stashScrollModifier') ?? 'Ctrl')
   setWheelClickToggleKey(store.get('wheelClickToggleKey'))
   if (!IS_E2E) setWheelClickEnabled(store.get('wheelClickEnabled') ?? false)
@@ -690,7 +702,7 @@ app.whenReady().then(() => {
       console.warn('[app-restart] dev build — close and `npm run dev` to re-attach')
       return
     }
-    relaunchApp(restartPlatformArgs(currentEnv(), store.get('platformDisplayMode')))
+    relaunchApp()
     app.quit()
   })
 
@@ -727,10 +739,14 @@ app.on('will-quit', () => {
   recordMainBreadcrumb('will-quit')
   stopHotkeyListener()
   stopOnlineSync()
+  void stopTradeLink()
   recordMainBreadcrumb('will-quit complete')
   // Let Electron finish shutting down its child processes before the AppImage
   // runtime unmounts their executables. app.exit() interrupts that teardown.
 })
+
+// macOS reopens the running app instead of starting a second instance.
+app.on('activate', () => showAppWindow())
 
 app.on('window-all-closed', () => {
   /* intentional - overlay is hidden, not destroyed */

@@ -1,9 +1,11 @@
 import {
+  isArtPath,
   LIMITS,
   type Card,
   type ModLine,
   type ModSection,
   NINJA_ASSETS_PREFIX,
+  type Passives,
   POECDN_PREFIX,
   SLOTS,
   type Slot,
@@ -19,6 +21,8 @@ import { clip } from './text'
 export interface NormalizeOptions {
   now: Date
   hideCharacterName: boolean
+  /** Where the character came from; poe.ninja unless the caller says otherwise. */
+  sourceKind?: string
 }
 
 export interface NormalizedCharacter {
@@ -300,6 +304,41 @@ function buildSkill(entry: NinjaCharacter['skills'][number], warnings: string[])
   }
 }
 
+function nodeIds(ids: number[]): number[] {
+  const valid = ids.filter((id) => Number.isInteger(id) && id >= 0 && id <= 0xffffffff)
+  return [...new Set(valid)].slice(0, LIMITS.passiveNodes)
+}
+
+function radiusOrNull(n: number | null | undefined): number | null {
+  return n != null && n >= 0 ? n : null
+}
+
+/** `jewels` is the snapshot's final list: sockets point into it by index. */
+function buildPassives(
+  raw: NonNullable<NinjaCharacter['passives']>,
+  jewels: SnapshotItem[],
+  sourceOf: Map<SnapshotItem, NinjaItemData>,
+): Passives {
+  const sockets = jewels.flatMap((item, jewel) => {
+    const slot = sourceOf.get(item)?.x
+    if (slot === undefined || !Number.isSafeInteger(slot) || slot < 0) return []
+    const data = raw.jewelRadii[String(slot)]
+    return [{ slot, jewel, radius: radiusOrNull(data?.radius), radiusMin: radiusOrNull(data?.radiusMin) }]
+  })
+  return {
+    classId: clip(raw.classId),
+    nodes: nodeIds(raw.nodes),
+    sets: raw.sets.slice(0, LIMITS.passiveSets).map(nodeIds),
+    overrides: raw.overrides.slice(0, LIMITS.passiveOverrides).map((o) => ({
+      name: clean(o.name),
+      icon: o.icon && o.icon.length <= LIMITS.string && isArtPath(o.icon) ? o.icon : null,
+      stats: o.stats.map(clean).filter(Boolean).slice(0, LIMITS.keystoneStats),
+      nodes: nodeIds(o.nodes),
+    })),
+    sockets: sockets.slice(0, LIMITS.passiveSockets),
+  }
+}
+
 /** Build the display-ready snapshot from a poe.ninja character. Tiers and prices
  *  are layered on afterwards by enrich.ts. */
 export function normalizeCharacter(raw: NinjaCharacter, opts: NormalizeOptions): NormalizedCharacter {
@@ -356,7 +395,7 @@ export function normalizeCharacter(raw: NinjaCharacter, opts: NormalizeOptions):
       league: clip(raw.league),
       activeWeaponSet: raw.useSecondWeaponSet ? 2 : 1,
     },
-    source: { kind: 'poe.ninja', updatedUtc: toIsoUtc(raw.updatedUtc, opts.now) },
+    source: { kind: opts.sourceKind ?? 'poe.ninja', updatedUtc: toIsoUtc(raw.updatedUtc, opts.now) },
     publishedUtc: opts.now.toISOString(),
     equipment,
     flasks,
@@ -375,6 +414,7 @@ export function normalizeCharacter(raw: NinjaCharacter, opts: NormalizeOptions):
       }))
       .filter((k) => k.name)
       .slice(0, LIMITS.keystones),
+    ...(raw.passives ? { passives: buildPassives(raw.passives, jewels, sourceOf) } : {}),
     pob,
     patches: [],
   }

@@ -1,6 +1,9 @@
 import { Down, Up } from '@icon-park/react'
+import type { ModHighlight, TradeActionResult } from '@shared/types'
 import type { Listing } from '../trade-types'
 import { ExpandedListing } from './ExpandedListing'
+import { TradeActionButton, type TradeActionStatus } from './TradeActionButton'
+import type { ModSearch } from './listing-mods'
 import { formatTimeAgo } from './constants'
 import { RuneSocketOverlayPoe2 } from '../../components/sockets/RuneSocketOverlay.poe2'
 import { SocketOverlayPoe1 } from '../../components/sockets/SocketOverlay.poe1'
@@ -8,11 +11,17 @@ import { usePoeVersion } from '../poe-version-context'
 import type { ResultsView } from '../trade-settings'
 import { zebraRowBg } from '../utils'
 import { CurrencyIcon } from '../CurrencyIcon'
-import { formatPriceTooltip } from '../currency-short-labels'
 import { HoverTooltip } from '../HoverTooltip'
+import { type ChaosRates, priceTooltip } from './chaos-equivalent'
+import { m } from '@shared/paraglide/messages.js'
+
+export type { TradeActionStatus }
 
 export function TradeListings({
   listings,
+  modSearch,
+  hideBondedMods,
+  modHighlight,
   total,
   itemClass,
   itemName,
@@ -28,8 +37,15 @@ export function TradeListings({
   onLoadMore,
   loadingMore,
   resultsView = 'default',
+  chaosRates,
+  stale = false,
+  loading = false,
+  inline = false,
 }: {
   listings: Listing[]
+  modSearch?: ModSearch
+  hideBondedMods?: boolean
+  modHighlight?: ModHighlight
   total: number | null
   itemClass: string
   itemName: string
@@ -40,30 +56,50 @@ export function TradeListings({
   /** Trade actions (Travel to Hideout / Whisper) render only when the caller wires
    *  these up. The regex tool deliberately omits them, so all three are optional. */
   loggedIn?: boolean
-  actionStatus?: Record<string, 'pending' | 'success' | 'failed'>
-  setActionStatus?: React.Dispatch<React.SetStateAction<Record<string, 'pending' | 'success' | 'failed'>>>
+  actionStatus?: Record<string, TradeActionStatus>
+  setActionStatus?: React.Dispatch<React.SetStateAction<Record<string, TradeActionStatus>>>
   queryId: string | null
   league: string
   onLoadMore?: () => void
   loadingMore?: boolean
   resultsView?: ResultsView
+  /** PoE2 rates for the "≈ N chaos" part of each price tooltip; omitted, none. */
+  chaosRates?: ChaosRates
+  /** The search changed after these came back, so they no longer match it. */
+  stale?: boolean
+  /** A new search is running. These stay up until it lands, with their buttons off. */
+  loading?: boolean
+  /** Scroll with the parent, not in a box of its own. The match count pins below the parent's pinned rows. */
+  inline?: boolean
 }): JSX.Element {
   const poeVersion = usePoeVersion()
   const openAll = resultsView === 'open-all'
   const compact = resultsView === 'shrinkydink'
   const matchCount = total ?? listings.length
   return (
-    <div className="relative flex-1 min-h-0 flex flex-col mx-[-14px] mt-0 -mb-[10px]">
-      {matchCount > 0 && (
-        // Anchored to this non-scrolling wrapper (not sticky inside the scroll
-        // area), so it stays put on scroll. `-top` lifts it above the list top.
-        <div className="absolute right-3 -top-[3px] z-10 pointer-events-none">
-          <span className="rounded-full bg-black/50 px-[8px] py-[2px] text-[9px] font-semibold text-text-dim">
-            {matchCount} {matchCount === 1 ? 'Match' : 'Matches'}
-          </span>
-        </div>
-      )}
-      <div className="bg-black/20 overflow-hidden flex-1 min-h-0 overflow-y-auto rounded-none">
+    <div
+      aria-busy={loading}
+      data-dock-results={inline || undefined}
+      className={`flex flex-col mx-[-14px] mt-0 -mb-[10px] bg-black/20 ${inline ? 'grow shrink-0' : 'flex-1 min-h-0'}`}
+    >
+      <div
+        role="status"
+        className={`shrink-0 min-h-6 flex items-center justify-between gap-2 px-3 py-1 text-[11px] leading-tight overflow-hidden ${
+          stale ? 'text-accent' : 'text-text-dim'
+        } ${inline ? 'price-pinned sticky z-20 top-[calc(var(--dock-bar,0px)+var(--dock-search,0px)-2px)]' : 'relative'}`}
+        // The rows scroll under it, so it needs the panel's colour behind the shade the list adds.
+        style={inline ? { background: 'linear-gradient(rgba(0,0,0,0.2) 0 0), var(--bg-solid)' } : undefined}
+      >
+        <span className="min-w-0">{stale && m.trade_results_stale()}</span>
+        <span className="shrink-0 tabular-nums">
+          {matchCount === 1 ? m.trade_match_one({ count: matchCount }) : m.trade_match_many({ count: matchCount })}
+        </span>
+        {loading && <span aria-hidden="true" className="results-loading-line" />}
+      </div>
+      <div
+        className={`flex-1 rounded-none transition-opacity duration-150 ${inline ? 'overflow-x-clip' : 'overflow-hidden min-h-0 overflow-y-auto'}`}
+        style={{ opacity: loading ? 0.25 : stale ? 0.42 : 1 }}
+      >
         {listings.map((l, i) => {
           const isExpanded = openAll || expandedListing === l.id
           return (
@@ -121,7 +157,8 @@ export function TradeListings({
                           if (poeVersion === 2) {
                             return (
                               <RuneSocketOverlayPoe2
-                                count={sockets.length}
+                                sockets={sockets}
+                                hideBondedMods={hideBondedMods}
                                 itemClass={itemClass}
                                 itemName={itemName}
                                 sz={sz}
@@ -148,7 +185,7 @@ export function TradeListings({
 
                 {/* Price */}
                 {l.price ? (
-                  <HoverTooltip text={formatPriceTooltip(l.price.amount, l.price.currency)} className="shrink-0">
+                  <HoverTooltip text={priceTooltip(l.price.amount, l.price.currency, chaosRates)} className="shrink-0">
                     <span
                       className="flex items-center justify-center gap-1 font-bold text-sm font-[inherit] bg-black/30 rounded-full px-[10px] py-[3px]"
                       style={{ minWidth: priceChipMinWidth }}
@@ -162,14 +199,14 @@ export function TradeListings({
                     className="flex items-center justify-center shrink-0 text-text-dim text-[11px] bg-black/30 rounded-full px-[10px] py-[3px]"
                     style={{ minWidth: priceChipMinWidth }}
                   >
-                    No price
+                    {m.trade_no_price()}
                   </span>
                 )}
 
                 {l.itemData?.memoryStrands != null && (
                   <span className="shrink-0 rounded-full bg-black/30 px-[8px] py-[2px] text-[10px] font-semibold text-[#00e0be]">
                     {l.itemData.memoryStrands}
-                    {compact ? '' : ' Strands'}
+                    {compact ? '' : m.trade_strands_suffix()}
                   </span>
                 )}
 
@@ -179,12 +216,14 @@ export function TradeListings({
                 {(() => {
                   const kit = l.itemData?.mercenarySkills
                   const hasKit = !!kit && kit.length > 0
+                  const action = loggedIn ? actionStatus[l.id] : undefined
+                  const failure = action?.status === 'failed' ? action.message : undefined
                   return (
                     <>
                       <div
-                        className={`min-w-0 flex ${hasKit ? 'shrink-0 max-w-[96px]' : 'flex-1'} ${
-                          compact ? 'items-center gap-2' : 'flex-col'
-                        }`}
+                        className={`min-w-0 flex ${
+                          hasKit ? `shrink-0 ${failure ? 'max-w-[150px]' : 'max-w-[96px]'}` : 'flex-1'
+                        } ${compact ? 'items-center gap-2' : 'flex-col'}`}
                       >
                         <span
                           className="text-[10px] truncate"
@@ -192,8 +231,16 @@ export function TradeListings({
                         >
                           {l.account}
                         </span>
-                        {l.indexed && (
-                          <span className="text-[9px] text-text-dim whitespace-nowrap">{formatTimeAgo(l.indexed)}</span>
+                        {failure ? (
+                          <span role="status" className="text-[11px] leading-tight text-danger break-words min-w-0">
+                            {failure}
+                          </span>
+                        ) : (
+                          l.indexed && (
+                            <span className="text-[9px] text-text-dim whitespace-nowrap">
+                              {formatTimeAgo(l.indexed)}
+                            </span>
+                          )
                         )}
                       </div>
 
@@ -233,70 +280,36 @@ export function TradeListings({
                 {/* Trade actions - only show when logged in */}
                 {loggedIn &&
                   (() => {
-                    const status = actionStatus[l.id]
-                    const isActing = status === 'pending'
-                    const isDone = status === 'success' || status === 'failed'
-                    const label = l.instantBuyout
-                      ? isActing
-                        ? 'Traveling...'
-                        : isDone
-                          ? status === 'success'
-                            ? 'Success'
-                            : 'Failed'
-                          : 'Travel to Hideout'
-                      : isActing
-                        ? 'Whispering...'
-                        : isDone
-                          ? status === 'success'
-                            ? 'Whisper Sent'
-                            : 'Failed'
-                          : 'Whisper'
+                    const action = actionStatus[l.id]
+                    const tooltip =
+                      action?.status === 'failed'
+                        ? undefined
+                        : action?.status === 'in-demand'
+                          ? m.trade_in_demand_title()
+                          : l.instantBuyout
+                            ? m.trade_visit_hideout_title()
+                            : m.trade_send_whisper_title()
                     return (
-                      <button
+                      <TradeActionButton
+                        action={action}
+                        instant={!!l.instantBuyout}
+                        disabled={loading}
+                        title={tooltip}
                         onClick={async (e) => {
                           e.stopPropagation()
-                          if (isActing || !queryId) return
-                          setActionStatus((prev) => ({ ...prev, [l.id]: 'pending' }))
+                          if (action?.status === 'pending' || !queryId) return
+                          setActionStatus((prev) => ({ ...prev, [l.id]: { status: 'pending' } }))
+                          let result: TradeActionResult
                           try {
-                            if (l.instantBuyout) {
-                              await window.api.visitHideout(queryId, l.id, league)
-                            } else {
-                              await window.api.whisperSeller(queryId, l.id, league)
-                            }
-                            setActionStatus((prev) => ({ ...prev, [l.id]: 'success' }))
+                            result = l.instantBuyout
+                              ? await window.api.visitHideout(queryId, l.id, league)
+                              : await window.api.whisperSeller(queryId, l.id, league)
                           } catch {
-                            setActionStatus((prev) => ({ ...prev, [l.id]: 'failed' }))
+                            result = { status: 'failed', message: m.trade_request_failed_fallback() }
                           }
+                          setActionStatus((prev) => ({ ...prev, [l.id]: result }))
                         }}
-                        disabled={isActing}
-                        title={l.instantBuyout ? 'Visit hideout via trade site' : 'Send whisper via trade site'}
-                        className="px-2 py-[3px] text-[9px] font-semibold border-none rounded-[3px] shrink-0 whitespace-nowrap"
-                        style={{
-                          background:
-                            status === 'success'
-                              ? 'rgba(40,80,40,0.4)'
-                              : status === 'failed'
-                                ? 'rgba(100,35,35,0.4)'
-                                : 'rgba(255,255,255,0.06)',
-                          color: status === 'success' ? '#fff' : status === 'failed' ? '#fff' : 'var(--text-dim)',
-                          cursor: isActing ? 'default' : 'pointer',
-                          opacity: isActing ? 0.6 : 1,
-                        }}
-                        onMouseEnter={(e) => {
-                          if (!isActing && !isDone) {
-                            e.currentTarget.style.background = 'rgba(255,255,255,0.12)'
-                            e.currentTarget.style.color = 'var(--text)'
-                          }
-                        }}
-                        onMouseLeave={(e) => {
-                          if (!isActing && !isDone) {
-                            e.currentTarget.style.background = 'rgba(255,255,255,0.06)'
-                            e.currentTarget.style.color = 'var(--text-dim)'
-                          }
-                        }}
-                      >
-                        {label}
-                      </button>
+                      />
                     )
                   })()}
 
@@ -317,32 +330,35 @@ export function TradeListings({
 
               {/* Expanded item details (also shown for every row in Open All mode) */}
               {isExpanded && l.itemData && (
-                <ExpandedListing listing={l} itemClass={itemClass} itemName={itemName} itemRarity={itemRarity} />
+                <ExpandedListing
+                  listing={l}
+                  modSearch={modSearch}
+                  hideBondedMods={hideBondedMods}
+                  modHighlight={modHighlight}
+                  itemClass={itemClass}
+                  itemName={itemName}
+                  itemRarity={itemRarity}
+                />
               )}
             </div>
           )
         })}
-        {total != null && total > listings.length && (
-          <div className="px-[10px] py-1 text-[9px] text-text-dim text-center">
-            Showing {listings.length} of {total} results
-            {onLoadMore && (
-              <button
-                style={{ marginLeft: 6 }}
-                onClick={onLoadMore}
-                disabled={loadingMore}
-                className="text-[9px] px-[6px] py-[1px] border-none cursor-pointer font-semibold bg-white/[0.06] text-text-dim rounded-[2px] disabled:opacity-40"
-                onMouseEnter={(e) => {
-                  if (!loadingMore) e.currentTarget.style.background = 'rgba(255,255,255,0.12)'
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.background = 'rgba(255,255,255,0.06)'
-                }}
-              >
-                {loadingMore ? 'Loading...' : 'Load more'}
-              </button>
-            )}
-          </div>
-        )}
+        {total != null &&
+          total > listings.length &&
+          (onLoadMore ? (
+            <button
+              type="button"
+              onClick={onLoadMore}
+              disabled={loadingMore}
+              className="flex w-full min-h-6 items-center justify-center rounded-none border-none px-3 py-1 text-[11px] font-semibold tabular-nums bg-white/[0.06] text-text enabled:hover:bg-white/[0.12] disabled:opacity-50 disabled:cursor-default focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+            >
+              {loadingMore ? m.trade_loading() : m.trade_load_more_count({ shown: listings.length, total })}
+            </button>
+          ) : (
+            <div className="px-3 py-1 text-[11px] text-text-dim text-center">
+              {m.trade_showing_results({ shown: listings.length, total })}
+            </div>
+          ))}
       </div>
     </div>
   )
